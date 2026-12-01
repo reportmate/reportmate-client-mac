@@ -448,7 +448,7 @@ restore_placeholders() {
 if [ "$SKIP_BUILD" = false ]; then
     log_step "Building ${PROJECT_NAME}..."
     
-    BUILD_FLAGS="-c ${CONFIGURATION}"
+    BUILD_FLAGS="-c ${CONFIGURATION} --arch arm64"
     if [ "$VERBOSE" = true ]; then
         BUILD_FLAGS="${BUILD_FLAGS} --verbose"
     fi
@@ -465,49 +465,24 @@ if [ "$SKIP_BUILD" = false ]; then
     fi
 
     swift build ${BUILD_FLAGS}
-    
-    if [ "$CONFIGURATION" = "release" ]; then
-        # Try arm64 first, fall back to x86_64
-        if [ -d ".build/arm64-apple-macosx/release" ]; then
-            BUILD_PATH=".build/arm64-apple-macosx/release"
-        elif [ -d ".build/x86_64-apple-macosx/release" ]; then
-            BUILD_PATH=".build/x86_64-apple-macosx/release"
-        else
-            BUILD_PATH=".build/release"
-        fi
-    else
-        if [ -d ".build/arm64-apple-macosx/debug" ]; then
-            BUILD_PATH=".build/arm64-apple-macosx/debug"
-        elif [ -d ".build/x86_64-apple-macosx/debug" ]; then
-            BUILD_PATH=".build/x86_64-apple-macosx/debug"
-        else
-            BUILD_PATH=".build/debug"
-        fi
-    fi
-    
-    EXECUTABLE_PATH="${BUILD_PATH}/${PRODUCT_NAME}"
-    
-    if [ ! -f "$EXECUTABLE_PATH" ]; then
-        log_error "Build failed - executable not found at: $EXECUTABLE_PATH"
-        exit 1
-    fi
-    
-    log_success "Build completed: ${EXECUTABLE_PATH}"
 else
     log_info "Skipping build step"
-    if [ "$CONFIGURATION" = "release" ]; then
-        BUILD_PATH=".build/arm64-apple-macosx/release"
-        [ ! -d "$BUILD_PATH" ] && BUILD_PATH=".build/release"
-    else
-        BUILD_PATH=".build/arm64-apple-macosx/debug"
-        [ ! -d "$BUILD_PATH" ] && BUILD_PATH=".build/debug"
-    fi
-    EXECUTABLE_PATH="${BUILD_PATH}/${PRODUCT_NAME}"
+fi
+
+BUILD_PATH="$(swift build -c "$CONFIGURATION" --arch arm64 --show-bin-path)"
+EXECUTABLE_PATH="${BUILD_PATH}/${PRODUCT_NAME}"
+if [ ! -f "$EXECUTABLE_PATH" ]; then
+    log_error "Executable not found at: $EXECUTABLE_PATH"
+    exit 1
+fi
+if [ "$(lipo -archs "$EXECUTABLE_PATH")" != arm64 ]; then
+    log_error "Expected an arm64-only executable at: $EXECUTABLE_PATH"
+    exit 1
 fi
 
 # Stamp a copied GUI or helper binary with the SDK it was built against. The
 # -platform_version linker flag above can be lost on its way to the linker in a
-# universal SwiftPM build, leaving the binary marked with the 14.0 SDK, and
+# SwiftPM build, leaving the binary marked with the 14.0 SDK, and
 # AppKit then draws the pre-macOS 26 window chrome. vtool rewrites the load
 # command after linking, before signing, which always takes.
 stamp_build_version() {
@@ -1186,16 +1161,109 @@ for label in ${LABELS}; do
     /bin/launchctl enable "system/${label}" 2>/dev/null
 done
 
-# Registration needs approval, which a managed login-items profile for
-# com.github.reportmate grants silently; without one each daemon waits in
-# System Settings > General > Login Items & Extensions. Never fail the install
-# over it, but never swallow it either: a daemon that does not run is a module
-# that silently stops being collected.
-if "$RUNNER" --register-daemons; then
-    log_message "LaunchDaemons registered"
-else
-    log_message "WARNING: one or more LaunchDaemons failed to register - collection they schedule will not run"
+daemon_ready() {
+    local label="$1" source="${APP_ROOT}/Library/LaunchDaemons/$1.plist"
+    local job executable definition expected actual
+    job=$(/bin/launchctl print "system/$label" 2>/dev/null) || return 1
+    if [[ "$job" == *"program = $RUNNER"$'\n'* ]]; then
+        executable="$RUNNER"
+    elif [[ "$job" == *"program identifier = Contents/MacOS/managedreportsrunner (mode:"* &&
+            "$job" == *"parent bundle identifier = com.github.reportmate"$'\n'* ]]; then
+        executable=managedreportsrunner
+    else
+        return 1
+    fi
+
+    definition=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$source") || return 1
+    expected=$(printf '%s\n' "$definition" | /usr/bin/awk -v executable="$executable" '
+        /^    / { if (++count == 1) print executable; else print substr($0, 5) }
+        END { if (count == 0) exit 1 }
+    ') || return 1
+    actual=$(printf '%s\n' "$job" | /usr/bin/awk '
+        /^\targuments = [{]$/ { arguments = 1; next }
+        arguments && /^\t\t/ { print substr($0, 3); next }
+        arguments { exit }
+    ')
+    [[ "$actual" == "$expected" ]]
+}
+
+log_daemon_state() {
+    local label="$1" job
+    if job=$(/bin/launchctl print "system/$label" 2>&1); then
+        printf '%s\n' "$job" | /usr/bin/awk -v label="$label" '
+            /^\t(state|program|program identifier|parent bundle identifier|last exit code) = / {
+                print label ": " substr($0, 2)
+            }
+        '
+    else
+        log_message "$label: launchctl print: $job"
+    fi
+}
+
+# Recover a missing label with the same app-bundled definition as a regular
+# system LaunchDaemon. Do not replace any jobs already loaded from the bundle.
+recover_daemon() {
+    local label="$1" source="${APP_ROOT}/Library/LaunchDaemons/$1.plist"
+    local destination="${LD_ROOT}/$1.plist" stage attempt output
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "$source")" == "$label" &&
+       "$(/usr/libexec/PlistBuddy -c 'Print :BundleProgram' "$source")" == Contents/MacOS/managedreportsrunner ]] || return 1
+    stage=$(/usr/bin/mktemp -d "${LD_ROOT}/.reportmate.XXXXXX") || return 1
+    if ! /bin/cp "$source" "$stage/job.plist" ||
+       ! /usr/libexec/PlistBuddy -c 'Delete :BundleProgram' "$stage/job.plist" ||
+       ! /usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 $RUNNER" "$stage/job.plist" ||
+       ! /usr/bin/plutil -lint "$stage/job.plist" >/dev/null ||
+       ! /usr/sbin/chown root:wheel "$stage/job.plist" ||
+       ! /bin/chmod 644 "$stage/job.plist" ||
+       ! /bin/mv -f "$stage/job.plist" "$destination"; then
+        [[ ! -f "$stage/job.plist" ]] || /bin/rm "$stage/job.plist"
+        /bin/rmdir "$stage"
+        return 1
+    fi
+    /bin/rmdir "$stage"
+
+    /bin/launchctl bootout "system/$label" 2>/dev/null || true
+    for attempt in {1..10}; do
+        output=$(/bin/launchctl bootstrap system "$destination" 2>&1)
+        if daemon_ready "$label"; then
+            log_message "Recovered $label from the bundled job definition"
+            return 0
+        fi
+        log_message "$label: recovery attempt $attempt did not load the job: $output"
+        if (( attempt < 10 )); then /bin/sleep 1; fi
+    done
+    return 1
+}
+
+registration_output=$("$RUNNER" --register-daemons 2>&1)
+registration_status=$?
+if [[ -n "$registration_output" ]]; then
+    printf '%s\n' "$registration_output"
 fi
+# Approval is an operator decision. A waiting job must not be installed by a
+# different mechanism that would avoid that decision.
+if [[ "$registration_output" == *"waiting for approval in Login Items"* ]]; then
+    log_message "ERROR: ReportMate LaunchDaemons require Login Items approval"
+    exit 1
+fi
+if (( registration_status != 0 )); then
+    log_message "Bundled registration returned status $registration_status; checking each launchd job"
+fi
+
+unavailable=()
+for label in ${LABELS}; do
+    if ! daemon_ready "$label"; then
+        log_daemon_state "$label"
+        if ! recover_daemon "$label"; then
+            log_daemon_state "$label"
+            unavailable+=("$label")
+        fi
+    fi
+done
+if (( ${#unavailable[@]} > 0 )); then
+    log_message "ERROR: Required ReportMate LaunchDaemons are unavailable: ${unavailable[*]}"
+    exit 1
+fi
+log_message "Verified all ${#LABELS[@]} ReportMate LaunchDaemons"
 
 # PATH entry: the app's own executable, with no symlink or wrapper in between
 echo "${APP_ROOT}/MacOS" > /etc/paths.d/reportmate 2>/dev/null
@@ -1434,34 +1502,12 @@ POSTINSTALL_RUN
         cat > "$SCRIPTS_DIR/preinstall" << 'PREINSTALL_SCRIPT'
 #!/bin/zsh
 # ReportMate Preinstall
-LD_ROOT="/Library/LaunchDaemons"
 
 log_message() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"; }
 log_message "Starting ReportMate preinstall..."
 
-# Legacy daemon
-[ -e "${LD_ROOT}/com.github.reportmate.plist" ] && {
-    /bin/launchctl bootout system "${LD_ROOT}/com.github.reportmate.plist" 2>/dev/null
-    rm -f "${LD_ROOT}/com.github.reportmate.plist"
-}
-
-# Daemons this app registered with SMAppService: unregister them through the
-# installed executable while it is still the old one, so launchd stops them and
-# the postinstall registers the new plists. Earlier layouts have a symlink at
-# that path and no registration, so they are skipped.
-RUNNER="/Applications/Utilities/Managed Reports Runner.app/Contents/MacOS/managedreportsrunner"
-if [ -f "$RUNNER" ] && [ ! -L "$RUNNER" ]; then
-    "$RUNNER" --unregister-daemons 2>&1 | while IFS= read -r line; do log_message "$line"; done
-fi
-
-# Daemons earlier releases copied to /Library/LaunchDaemons
-for daemon in com.github.reportmate.boot com.github.reportmate.hourly com.github.reportmate.fourhourly com.github.reportmate.daily com.github.reportmate.allmodules com.github.reportmate.installs com.github.reportmate.appusage com.github.reportmate.helper; do
-    daemon_path="${LD_ROOT}/${daemon}.plist"
-    [ -e "${daemon_path}" ] && {
-        /bin/launchctl bootout system "${daemon_path}" 2>/dev/null
-        rm -f "${daemon_path}"
-    }
-done
+# Job teardown and registration happen together in postinstall. An upgrade
+# that fails before postinstall leaves the previous registrations in place.
 
 pkill -f "managedreportsrunner" 2>/dev/null || true
 pkill -f "reportmate-appusage" 2>/dev/null || true
