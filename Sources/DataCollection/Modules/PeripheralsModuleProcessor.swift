@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 
 /// Peripherals module processor - Comprehensive peripheral device collection
@@ -20,12 +21,11 @@ import Foundation
 /// NOTE: Displays are NOT collected here - they are part of Hardware module
 public class PeripheralsModuleProcessor: BaseModuleProcessor, @unchecked Sendable {
     /// A PPD's text. CUPS commonly stores PPDs gzip-compressed, and vendor PPDs are
-    /// not always UTF-8, so the bytes decide how the file is read. Input, output and
-    /// decompression time are bounded so one bad file cannot stall collection.
+    /// not always UTF-8, so the bytes decide how the file is read. Input and output
+    /// are bounded so one bad file cannot stall collection or exhaust memory.
     static func readPPDContent(
         atPath path: String,
-        maxBytes: Int = 16 * 1024 * 1024,
-        timeout: TimeInterval = 10
+        maxBytes: Int = 16 * 1024 * 1024
     ) throws -> String {
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
         let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
@@ -36,41 +36,69 @@ public class PeripheralsModuleProcessor: BaseModuleProcessor, @unchecked Sendabl
 
         var data = try Data(contentsOf: url)
         if data.starts(with: [0x1F, 0x8B]) {
-            data = try decompressPPD(url, maxBytes: maxBytes, timeout: timeout)
+            data = try gunzip(data, maxBytes: maxBytes)
         }
         return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
     }
 
-    private static func decompressPPD(_ url: URL, maxBytes: Int, timeout: TimeInterval) throws -> Data {
-        let process = Process()
-        let output = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/gzip")
-        process.arguments = ["-dc"]
-        process.standardInput = try FileHandle(forReadingFrom: url)
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        try process.run()
+    /// Inflates one gzip member in-process. Spawning gzip with a timeout failed under
+    /// the background priority the scheduled runs use: the child could outlive the
+    /// timeout, and a valid file was then reported as corrupt.
+    static func gunzip(_ data: Data, maxBytes: Int) throws -> Data {
+        let corrupt = CocoaError(.fileReadCorruptFile)
+        let bytes = [UInt8](data)
+        guard bytes.count >= 18, bytes[0] == 0x1F, bytes[1] == 0x8B, bytes[2] == 8 else { throw corrupt }
 
-        let deadline = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)
-        defer { deadline.cancel() }
+        let flags = bytes[3]
+        let end = bytes.count - 8
+        var offset = 10
+        if flags & 0x04 != 0 {
+            guard offset + 2 <= end else { throw corrupt }
+            offset += 2 + (Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8))
+        }
+        for flag: UInt8 in [0x08, 0x10] where flags & flag != 0 {
+            while offset < end, bytes[offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        if flags & 0x02 != 0 { offset += 2 }
+        guard offset < end else { throw corrupt }
 
-        var data = Data()
-        while true {
-            let chunk = output.fileHandleForReading.availableData
-            if chunk.isEmpty { break }
-            data.append(chunk)
-            if data.count > maxBytes {
-                process.terminate()
-                process.waitUntilExit()
-                throw CocoaError(.fileReadTooLarge)
+        let stream = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { stream.deallocate() }
+        guard compression_stream_init(stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+            throw corrupt
+        }
+        defer { compression_stream_destroy(stream) }
+
+        let chunk = 64 * 1024
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunk)
+        defer { buffer.deallocate() }
+        var output = Data()
+        try bytes[offset..<end].withUnsafeBufferPointer { source in
+            stream.pointee.src_ptr = source.baseAddress!
+            stream.pointee.src_size = source.count
+            while true {
+                stream.pointee.dst_ptr = buffer
+                stream.pointee.dst_size = chunk
+                let status = compression_stream_process(stream, Int32(bitPattern: COMPRESSION_STREAM_FINALIZE.rawValue))
+                let produced = chunk - stream.pointee.dst_size
+                output.append(buffer, count: produced)
+                if output.count > maxBytes { throw CocoaError(.fileReadTooLarge) }
+                switch status {
+                case COMPRESSION_STATUS_END:
+                    return
+                case COMPRESSION_STATUS_OK where produced > 0 || stream.pointee.src_size > 0:
+                    continue
+                default:
+                    throw corrupt
+                }
             }
         }
-        process.waitUntilExit()
-        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        return data
+
+        let size = UInt32(bytes[end + 4]) | UInt32(bytes[end + 5]) << 8
+            | UInt32(bytes[end + 6]) << 16 | UInt32(bytes[end + 7]) << 24
+        guard size == UInt32(truncatingIfNeeded: output.count) else { throw corrupt }
+        return output
     }
 
     

@@ -44,6 +44,20 @@ final class PPDContentTests: XCTestCase {
         XCTAssertThrowsError(try PeripheralsModuleProcessor.readPPDContent(atPath: path.path, maxBytes: 1024))
     }
 
+    func testRejectsTruncatedGzip() throws {
+        let plain = directory.appendingPathComponent("short")
+        try String(repeating: "*Manufacturer: \"HP\"\n", count: 200).write(to: plain, atomically: true, encoding: .utf8)
+        let gzip = Process()
+        gzip.executableURL = URL(fileURLWithPath: "/usr/bin/gzip")
+        gzip.arguments = [plain.path]
+        try gzip.run()
+        gzip.waitUntilExit()
+        let whole = try Data(contentsOf: directory.appendingPathComponent("short.gz"))
+        let path = directory.appendingPathComponent("truncated.gz")
+        try whole.prefix(whole.count - 12).write(to: path)
+        XCTAssertThrowsError(try PeripheralsModuleProcessor.readPPDContent(atPath: path.path))
+    }
+
     func testReadsLatin1PPD() throws {
         let path = directory.appendingPathComponent("latin.ppd")
         try Data([0x2A, 0x4E, 0xE9]).write(to: path)
