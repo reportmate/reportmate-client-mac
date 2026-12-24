@@ -9,21 +9,12 @@ let package = Package(
         .macOS(.v14) // macOS Sonoma minimum for Swift 6.2 features
     ],
     products: [
+        // The one executable: the app's CFBundleExecutable. It opens the window,
+        // runs the privileged helper (--helper), the usage watcher (--appusage)
+        // or the collector, chosen by its arguments (Sources/App/AppEntry.swift).
         .executable(
             name: "managedreportsrunner",
-            targets: ["ReportMate"]
-        ),
-        .executable(
-            name: "reportmate-appusage",
-            targets: ["Watcher"]
-        ),
-        .executable(
-            name: "ReportMateApp",
             targets: ["App"]
-        ),
-        .executable(
-            name: "ReportMateHelper",
-            targets: ["Helper"]
         ),
         .library(
             name: "ReportMateXPC",
@@ -58,7 +49,8 @@ let package = Package(
             ],
             path: "Sources/ReportMateLogging"
         ),
-        .executableTarget(
+        // The collector, as a library the app's executable runs.
+        .target(
             name: "ReportMate",
             dependencies: [
                 "ReportMateLogging",
@@ -74,7 +66,7 @@ let package = Package(
                 .copy("Resources")
             ]
         ),
-        .executableTarget(
+        .target(
             name: "Watcher",
             dependencies: [
                 "ReportMateLogging",
@@ -86,18 +78,28 @@ let package = Package(
         ),
         .executableTarget(
             name: "App",
-            dependencies: ["ReportMateXPC"],
+            dependencies: ["ReportMateXPC", "ReportMate", "Helper", "Watcher"],
             path: "Sources/App"
         ),
-        .executableTarget(
+        .target(
             name: "Helper",
             dependencies: ["ReportMateXPC"],
             path: "Sources/Helper"
         ),
         .testTarget(
+            name: "ReportMateXPCTests",
+            dependencies: ["ReportMateXPC"],
+            path: "Tests/ReportMateXPCTests"
+        ),
+        .testTarget(
             name: "ReportMateLoggingTests",
             dependencies: ["ReportMateLogging"],
             path: "Tests/ReportMateLoggingTests"
+        ),
+        .testTarget(
+            name: "AppTests",
+            dependencies: ["App"],
+            path: "Tests/AppTests"
         ),
         .testTarget(
             name: "ReportMateTests",

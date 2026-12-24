@@ -1,535 +1,212 @@
 # ReportMate macOS Client
 
-ReportMate Client-side macOS application for gathering endpoint telemetry for monitoring dashboard using `osquery`.
+Native macOS endpoint agent for ReportMate. It collects device telemetry —
+hardware, system, security, network, identity, applications, managed installs,
+MDM state and peripherals — and POSTs it to the ReportMate API as a JSON
+payload.
 
-Written in Swift 6.2. Designed to run as a native macOS binary with async/await and modern concurrency. It collects detailed device information using `osquery` with bash and Python fallbacks, and securely transmits it to the ReportMate API.
+Written in Swift (Swift tools 6.0, `.macOS(.v14)`) and built with Swift Package
+Manager. Data comes from osquery and the macadmins osquery extension where a
+table exists, and from shell tools such as `system_profiler`, `ioreg`, `dscl`
+and `profiles` where it does not.
 
-## Quick Start
+The package ships one executable, `managedreportsrunner`, inside
+`Managed Reports Runner.app`. Its arguments choose what it does: with none it
+opens the settings, run and log window, `--helper` serves the privileged XPC
+helper, `--appusage` runs the application usage watcher, `--register-daemons`
+and `--unregister-daemons` manage the LaunchDaemons, and anything else is the
+collector.
 
-### Prerequisites
+Development guide: [wiki](wiki/README.md). User documentation is in the
+[GitHub wiki](https://github.com/reportmate/reportmate-client-mac/wiki).
 
-- macOS 14.0+ (Sonoma)
-- Xcode 15.0+ with Swift 6.2
-- Swift Package Manager
-- osquery (recommended via Homebrew: `brew install osquery`)
+## Install
 
-### Quick Build
+Requirements: macOS 14 or later on Apple silicon.
 
-```bash
-# Simple build
-make build
-
-# Release build
-make release
-
-# Create distribution packages
-make package
-
-# Build and code sign
-make sign
-```
-
-### Building ReportMate
-
-The project uses Swift Package Manager with automated build scripts:
+Releases publish an **unsigned** `ReportMate-<version>.pkg`. Sign and notarize
+it with your own Developer ID before deploying it to managed Macs; the release
+notes on each release show the `codesign`, `productsign` and `notarytool`
+commands.
 
 ```bash
-# Simple build
-./build.sh
-
-# Build specific version  
-./build.sh --version "2024.06.27"
-
-# Clean build for release
-./build.sh --clean --version "2024.06.27" --api-url "https://api.reportmate.com" --sign
+sudo installer -pkg ReportMate-<version>.pkg -target /
 ```
 
-### Detailed Build Process
+The postinstall:
 
-#### Development Build
+- installs osquery 5.21.0 from the upstream GitHub release when the Mac has no
+  osquery
+- registers the LaunchDaemons inside the app bundle with `SMAppService`
+- adds the Munki postflight hook when `/usr/local/munki` exists; a postflight that
+  already runs `postflight.d/` itself is left in place
+- writes preference defaults for keys that are not already set
+- starts a `--hello` check-in followed by one full collection
+
+Deploy a managed login items (service management) profile for
+`com.github.reportmate` before installing. A daemon that is waiting for approval
+in Login Items does not run, and the install reports an error.
+
+## Configure
+
+The preference domain is `com.github.reportmate`. Sources are merged in this
+order, each one winning over those before it:
+
+1. Embedded defaults
+2. `~/Library/Managed Reports/reportmate.plist` (root's home, since the collector runs as root)
+3. `REPORTMATE_*` environment variables
+4. `/Library/Preferences/com.github.reportmate.plist`
+5. A configuration profile
+6. `--api-url`, `--device-id` and `--storage-mode`
+
+At minimum the agent needs an API URL.
 
 ```bash
-# Build in debug mode
-swift build
-
-# Run tests
-swift test
-
-# Install locally for testing
-make install
+sudo defaults write /Library/Preferences/com.github.reportmate ApiUrl "https://reportmate.example.com"
 ```
 
-#### Release Build
+A configuration profile in the same domain can set any of these keys, and the
+window shows a profile-set value as read-only:
+
+`ApiUrl`, `DeviceId`, `Passphrase`, `ApiKey`, `CollectionInterval`, `LogLevel`,
+`EnabledModules`, `OsqueryPath`, `OsqueryExtensionPath`, `ExtensionEnabled`,
+`UseAltSystemInfo`, `ValidateSSL`, `Timeout`, `CompressPayload`,
+`MaxRetryAttempts`, `QueryTimeoutSeconds`, `ExtensionQueryTimeoutSeconds`,
+`ModuleTimeoutSeconds`, `StorageMode`
+
+Three of them are stored but change nothing in a collection: `CollectionInterval`
+(the LaunchDaemons set the schedule), `LogLevel` (`-v` sets verbosity) and
+`ValidateSSL` (certificates are always validated by the system).
+
+The environment can set `REPORTMATE_API_URL`, `REPORTMATE_DEVICE_ID`,
+`REPORTMATE_COLLECTION_INTERVAL`, `REPORTMATE_LOG_LEVEL`,
+`REPORTMATE_QUERY_TIMEOUT`, `REPORTMATE_EXTENSION_QUERY_TIMEOUT` and
+`REPORTMATE_MODULE_TIMEOUT`. The passphrase and API key are never read from the
+environment.
+
+## Run
+
+The collector is flag-based; there are no subcommands. It must run as root; any
+other user gets `ERROR: You must run this as root!`. Running the executable with
+no arguments opens the window instead of collecting.
+
+Collect every module in `EnabledModules` and transmit:
 
 ```bash
-# Build optimized binary
-swift build --configuration release
-
-# Create all distribution packages
-./build.sh --version "1.0.0" --sign
+sudo managedreportsrunner -v
 ```
 
-#### Custom Build Options
+Run only some modules:
 
 ```bash
-# Build with specific version
-./build.sh --version "2024.06.27"
-
-# Clean build
-./build.sh --clean --version "1.0.0"
-
-# Build with API URL preset
-./build.sh --api-url "https://api.reportmate.com" --sign
-
-# Verbose build output
-./build.sh --verbose
+sudo managedreportsrunner --run-modules security,network -vv
 ```
 
-**Output Packages:**
+| Flag | Effect |
+|---|---|
+| `-v`, `--verbose` | Raise verbosity; repeatable up to `-vvv` |
+| `--collect-only` | Collect and cache, do not transmit |
+| `--transmit-only` | Do not collect; re-send the newest cached payload |
+| `--hello` | Send the device identity with no module data, then exit |
+| `--run-module <name>` | Run exactly one module |
+| `--run-modules <a,b,c>` | Run a comma-separated list, in the order given |
+| `--device-id <id>` | Override `DeviceId` |
+| `--api-url <url>` | Override `ApiUrl` |
+| `--storage-mode <mode>` | Override `StorageMode`: `quick`, `deep` or `auto` |
+| `--random-delay <seconds>` | Wait a random time, up to this many seconds, before starting |
+| `--force` | Accepted and echoed in the run header; no other effect |
+| `--test`, `--info`, `--build` | Stubs: each prints one line and exits |
+| `--version`, `--help` | Build version; usage |
 
-The build process creates three deployment formats:
+Modules: `hardware`, `system`, `network`, `security`, `applications`,
+`management`, `inventory`, `identity`, `peripherals`, `installs`. `displays` and
+`printers` are accepted as aliases of `peripherals`.
 
-1. **PKG Installer (Recommended)**
-   - File: `ReportMate-{version}.pkg`
-   - Use: Standard macOS installation via Installer.app
-   - Deployment: Double-click to install, or `sudo installer -pkg ReportMate.pkg -target /`
+## On disk
 
-2. **ZIP Archive**
-   - File: `ReportMate-{version}.zip`
-   - Use: Manual installation and automation
-   - Deployment: Extract and copy files to appropriate locations
+| Path | Contents |
+|---|---|
+| `/Applications/Utilities/Managed Reports Runner.app` | App bundle; `Contents/MacOS/managedreportsrunner` is its only executable |
+| `.../Contents/Library/LaunchDaemons/` | The daemon definitions |
+| `.../Contents/Resources/profiles/` | Privacy profile template |
+| `/etc/paths.d/reportmate` | Puts `Contents/MacOS` on `PATH` |
+| `/usr/local/reportmate/macadmins_extension.ext` | Bundled macadmins osquery extension |
+| `/Library/Preferences/com.github.reportmate.plist` | System preferences |
+| `/Library/Managed Reports/logs/` | `reportmate.log`, rolled daily with 30 days kept, plus per-daemon launchd logs |
+| `/Library/Managed Reports/cache/` | Per-run payload cache, newest 24 runs kept |
+| `/Library/Managed Reports/appusage.sqlite` | Usage watcher database |
 
-3. **DMG Disk Image**
-   - File: `ReportMate-{version}.dmg`
-   - Use: Distribution and manual installation
-   - Deployment: Mount DMG and run Install.sh script
+## Schedule
 
-## Architecture
+| Label | When | Does |
+|---|---|---|
+| `com.github.reportmate.hourly` | Every hour | `security,network,management,hardware` with `--storage-mode quick` |
+| `com.github.reportmate.fourhourly` | Every 4 hours | `applications,inventory,system,identity,peripherals` |
+| `com.github.reportmate.daily` | 09:00, random delay up to 59 minutes | `hardware` with `--storage-mode deep` |
+| `com.github.reportmate.allmodules` | 04:00, random delay up to 2 hours | All enabled modules |
+| `com.github.reportmate.installs` | No schedule; started by the Munki postflight | `installs` |
+| `com.github.reportmate.appusage` | At load, kept alive | Usage watcher |
+| `com.github.reportmate.helper` | On demand, when the window connects | Privileged helper |
 
-ReportMate for macOS follows a modular architecture similar to the Windows client, but optimized for macOS with native Swift async/await patterns:
+## Privacy permissions
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                      ReportMate macOS                         │
-├─────────────────────────────────────────────────────────────────┤
-│ ┌─────────────┐ ┌─────────────┐ ┌─────────────┐ ┌─────────────┐ │
-│ │    Main     │ │Configuration│ │ Data        │ │   osquery   │ │
-│ │ Coordinator │ │  Manager    │ │ Collection  │ │   Service   │ │ 
-│ └─────────────┘ └─────────────┘ └─────────────┘ └─────────────┘ │
-│ ┌─────────────┐ ┌─────────────┐ ┌─────────────┐ ┌─────────────┐ │
-│ │     API     │ │ System Info │ │   Module    │ │   Logging   │ │
-│ │   Client    │ │   Service   │ │ Processors  │ │ & Telemetry │ │
-│ └─────────────┘ └─────────────┘ └─────────────┘ └─────────────┘ │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                     Data Collection                             │
-├─────────────────────────────────────────────────────────────────┤
-│ • System Information (system_profiler + osquery)               │
-│ • Security Status (System Extensions, Gatekeeper, FileVault)   │
-│ • Hardware Inventory (CPU, Memory, Disks, Peripherals)         │
-│ • Software Inventory (Applications, Frameworks, Homebrew)      │
-│ • Network Configuration (Interfaces, DNS, Proxies)             │
-│ • Management Information (MDM, Profiles, Certificates)         │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                   ReportMate API (Azure)                       │
-├─────────────────────────────────────────────────────────────────┤
-│ • Secure HTTPS transmission                                     │
-│ • Authentication & authorization                                │
-│ • Real-time dashboard updates                                   │
-│ • Data storage & analytics                                      │
-└─────────────────────────────────────────────────────────────────┘
-```
+ReportMate needs Full Disk Access. A privacy (PPPC) profile template ships at
+[`Sources/Resources/profiles/ReportMate-FullDiskAccess.mobileconfig`](Sources/Resources/profiles/ReportMate-FullDiskAccess.mobileconfig).
+It grants `SystemPolicyAllFiles` and `SystemPolicySysAdminFiles` to the app
+(`com.github.reportmate`, which covers every role of its single executable) and
+to osquery and the macadmins extension, which run as their own processes.
 
-## Installation Locations
+Before deploying it through your MDM, replace `PayloadOrganization`, the
+top-level `PayloadIdentifier` and the `TEAMID0000` placeholder with your own
+values, and regenerate the payload UUIDs with `uuidgen`. `build.sh --sign`
+re-signs the macadmins extension with your identity, so for your own signed
+build put your Team ID in the extension's code requirement too.
 
-After deployment, files are organized following macOS conventions:
-
-### Standard Installation
-```
-/usr/local/reportmate/
-├── managedreportsrunner            # Main executable
-├── version.plist                   # Version information
-└── config/
-    ├── reportmate.plist           # Default configuration
-    └── osquery/
-        └── modules/               # Query modules
-
-/Library/Application Support/ReportMate/
-├── reportmate.plist               # System configuration
-├── osquery/                       # osquery configurations
-└── profiles/                      # Configuration Profile templates
-
-/Library/LaunchDaemons/
-└── com.reportmate.client.plist    # Launch daemon configuration
-```
-
-### Binaries (`/usr/local/reportmate/`)
-
-- `managedreportsrunner` - Main ReportMate executable (Swift binary)
-- `version.plist` - Build and version information
-- `config/` - Default configuration files
-
-### Working Data (`~/Library/Application Support/ReportMate/`)
-
-- `reportmate.plist` - User-specific configuration
-- `cache/` - Temporary cache files
-- `logs/` - Application logs
-
-### System Configuration (`/Library/Application Support/ReportMate/`)
-
-- `reportmate.plist` - System-wide configuration
-- `osquery/` - Modular osquery configuration directory
-  - `enabled-modules.json` - Module configuration  
-  - `modules/` - Individual module query files
-- `profiles/` - Configuration Profile templates
-
-## Key Features
-
-### Core Functionality
-
-- **Native Swift Performance**: Compiled Swift 6.2 binary with modern async/await
-- **osquery Integration**: Primary data collection via osquery with intelligent fallbacks
-- **Modular Architecture**: Individual processors for different data collection modules
-- **macOS Native**: Leverages SystemConfiguration, IOKit, and macOS frameworks
-- **Configuration Profiles**: Full support for MDM deployment via Configuration Profiles
-- **Security Hardened**: Code-signed, sandboxed where appropriate, minimal privileges
-
-### Data Collection Modules
-
-- **Hardware Module**: CPU, memory, storage, peripherals via IOKit
-- **System Module**: OS version, uptime, users, processes
-- **Network Module**: Interfaces, routing, DNS, proxies
-- **Security Module**: FileVault, Gatekeeper, System Integrity Protection
-- **Applications Module**: Installed apps, Homebrew packages, App Store apps
-- **Management Module**: MDM enrollment, Configuration Profiles, certificates
-- **Inventory Module**: Device identification, asset tags, location services
-
-### Enterprise Features
-
-- **PKG Installer**: Standard macOS installer package
-- **Configuration Profiles**: Native MDM configuration support
-- **Logging & Monitoring**: Structured logging with os_log integration
-- **Error Handling**: Comprehensive error recovery and reporting
-- **Scheduled Execution**: LaunchDaemon integration for automated runs
-
-## Installation Paths
-
-### Standard Installation
-```
-/usr/local/reportmate/
-├── managedreportsrunner            # Main executable
-├── version.plist                   # Version information
-└── config/
-    ├── reportmate.plist           # Default configuration
-    └── osquery/
-        └── modules/               # Query modules
-
-/Library/Application Support/ReportMate/
-├── reportmate.plist               # System configuration
-├── osquery/                       # osquery configurations
-└── profiles/                      # Configuration Profile templates
-
-/Library/LaunchDaemons/
-└── com.reportmate.client.plist    # Launch daemon configuration
-```
-
-## Command Line Interface
+Check the app's requirement against your signed build:
 
 ```bash
-# Run data collection (default action)
-/usr/local/reportmate/managedreportsrunner run [--force] [--device-id ID] [--api-url URL]
-
-# Test configuration and connectivity  
-/usr/local/reportmate/managedreportsrunner test [--verbose]
-
-# Display system information
-/usr/local/reportmate/managedreportsrunner info [--json]
-
-# Install and configure
-sudo /usr/local/reportmate/managedreportsrunner install --api-url URL [--device-id ID] [--api-key KEY]
+codesign -dr - "/Applications/Utilities/Managed Reports Runner.app"
 ```
 
-## Configuration Management
+## Build from source
 
-The application uses a configuration hierarchy optimized for macOS:
+Requirements: an Apple silicon Mac, Xcode (the icon is compiled with `actool`;
+CI uses Xcode 26), and Homebrew `bash` — `build.sh` has a
+`#!/opt/homebrew/bin/bash` shebang and needs bash 5.
 
-1. **Command-line arguments** (highest precedence)
-2. **Environment variables** (`REPORTMATE_*`)
-3. **Configuration Profiles** (MDM-managed)
-4. **System plist** (`/Library/Application Support/ReportMate/reportmate.plist`)
-5. **User plist** (`~/Library/Application Support/ReportMate/reportmate.plist`)
-6. **Default configuration** (embedded in binary)
+`build.sh` generates `Sources/Generated/ModuleVersions.swift`, which is not
+committed, so run it once before `swift build` or `swift test` on a fresh clone.
 
-### Configuration Profile Example
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>PayloadContent</key>
-    <array>
-        <dict>
-            <key>PayloadType</key>
-            <string>com.github.reportmate</string>
-            <key>PayloadIdentifier</key>
-            <string>com.github.reportmate.settings</string>
-            <key>PayloadUUID</key>
-            <string>12345678-1234-1234-1234-123456789012</string>
-            <key>PayloadVersion</key>
-            <integer>1</integer>
-            <key>ApiUrl</key>
-            <string>https://api.reportmate.yourdomain.com</string>
-            <key>Passphrase</key>
-            <string>your-client-passphrase</string>
-            <key>CollectionInterval</key>
-            <integer>3600</integer>
-            <key>LogLevel</key>
-            <string>info</string>
-            <key>EnabledModules</key>
-            <array>
-                <string>hardware</string>
-                <string>system</string>
-                <string>network</string>
-                <string>security</string>
-                <string>applications</string>
-                <string>management</string>
-                <string>inventory</string>
-            </array>
-        </dict>
-    </array>
-    <key>PayloadDisplayName</key>
-    <string>ReportMate Configuration</string>
-    <key>PayloadIdentifier</key>
-    <string>com.github.reportmate.config</string>
-    <key>PayloadType</key>
-    <string>Configuration</string>
-    <key>PayloadUUID</key>
-    <string>87654321-4321-4321-4321-210987654321</string>
-    <key>PayloadVersion</key>
-    <integer>1</integer>
-</dict>
-</plist>
-```
-
-## Requirements
-
-### Runtime Requirements
-- macOS 14.0+ (Sonoma)
-- Administrator privileges for full data collection
-- Network connectivity to ReportMate API
-- osquery (automatically installed if missing)
-
-### Build Requirements  
-- macOS 14.0+
-- Xcode 15.0+ with Swift 6.2
-- Swift Package Manager
-- Homebrew (for dependencies)
-
-## Building and Development
-
-### Code Signing
-
-#### Automatic Code Signing
-
-The build script automatically detects available Developer ID certificates:
+Compile without packaging.
 
 ```bash
-./build.sh --sign
+./build.sh --skip-pkg --skip-zip --skip-dmg
 ```
 
-#### Manual Code Signing
+Build the pkg, ZIP and DMG for a given version. The ZIP and DMG hold only the
+bare executable; the pkg is the supported install.
 
 ```bash
-# List available identities
-security find-identity -v -p codesigning
-
-# Sign with specific identity
-codesign --sign "Developer ID Application: Your Name" --force --options runtime build/managedreportsrunner
+./build.sh --version 2026.01.15.1200
 ```
 
-### Development Workflow
-
-#### Setup Development Environment
+Sign and notarize a distribution build. Identities and notary credentials come
+from a `.env` file (see [`.env.example`](.env.example)).
 
 ```bash
-# Install dependencies
-make dev-setup
-
-# Format code
-make format
-
-# Lint code  
-make lint
-
-# Clone and setup
-git clone <repo-url>
-cd reportmate-client-mac
-
-# Install dependencies
-brew install osquery
-
-# Build and test
-swift build
-swift test
-
-# Create release build
-./build.sh --configuration release --sign
+./build.sh --clean --notarize
 ```
 
-### Testing
+`make build`, `make release`, `make package`, `make sign` and `make notarize`
+wrap the same script, and `make test` runs `swift test`. `./build.sh --help`
+lists the flags.
 
-```bash
-# Run unit tests
-swift test
-make test
+CI runs on pushes and pull requests to `main` that touch sources, tests,
+`Package.swift`, `build.sh` or the CI workflow: it compiles the release
+configuration, compiles the app icon and runs `swift test`. The release workflow
+builds the unsigned pkg and publishes it with its SHA-256, on a `v*`,
+`pilot-v*` or `YYYY.MM.DD.HHMM` tag or a manual run.
 
-# Integration tests  
-./test.sh --integration
+## License
 
-# Manual testing
-swift run managedreportsrunner test --verbose
-
-# Test binary directly
-.build/release/managedreportsrunner --help
-.build/release/managedreportsrunner test --verbose
-```
-
-#### Local Installation for Testing
-
-```bash
-# Install locally
-make install
-
-# Test installation
-/usr/local/reportmate/managedreportsrunner info
-```
-
-### Build Environment Variables
-
-The build process recognizes these environment variables:
-
-- `VERSION` - Override build version
-- `API_URL` - Default API endpoint for configuration
-- `CONFIGURATION` - Build configuration (debug/release)
-
-Example:
-```bash
-VERSION=1.0.0 API_URL=https://api.reportmate.com ./build.sh --sign
-```
-
-### Performance
-
-#### Build Times
-- Debug build: ~30 seconds
-- Release build: ~60 seconds  
-- Package creation: ~30 seconds
-
-#### Binary Size
-- Debug build: ~15MB
-- Release build: ~8MB
-- Compressed in ZIP: ~3MB
-
-### Troubleshooting
-
-#### Common Build Issues
-
-1. **Swift Version Mismatch**
-   ```bash
-   # Check Swift version
-   swift --version
-   # Should be 6.0+
-   ```
-
-2. **Missing Xcode Command Line Tools**
-   ```bash
-   xcode-select --install
-   ```
-
-3. **Package Dependencies**
-   ```bash
-   # Clean and rebuild packages
-   swift package clean
-   swift package resolve
-   ```
-
-#### Code Signing Issues
-
-1. **No Identity Found**
-   - Install Xcode and sign in with Apple Developer account
-   - Or create self-signed certificate for testing
-
-2. **Unsigned Binary Warnings**
-   - Use `--sign` flag during build
-   - Or manually sign after build
-
-#### Runtime Issues
-
-1. **Permission Denied**
-   ```bash
-   chmod +x /usr/local/reportmate/managedreportsrunner
-   ```
-
-2. **osquery Not Found**
-   ```bash
-   brew install osquery
-   # Or set custom path in configuration
-   ```
-
-### CI/CD Integration
-
-#### GitHub Actions Example
-
-```yaml
-name: Build ReportMate macOS Client
-
-on:
-  push:
-    tags: ['v*']
-
-jobs:
-  build:
-    runs-on: macos-latest
-    steps:
-    - uses: actions/checkout@v3
-    - name: Build
-      run: |
-        ./build.sh --version ${GITHUB_REF#refs/tags/v} --sign
-    - name: Upload Artifacts
-      uses: actions/upload-artifact@v3
-      with:
-        name: ReportMate-packages
-        path: build/output/
-```
-
-### Security Considerations
-
-1. **Code Signing**: Always sign production binaries
-2. **Notarization**: Consider notarizing for wider distribution
-3. **Sandboxing**: Evaluate sandboxing requirements
-4. **Permissions**: Binary requires admin privileges for full data collection
-
-### Privacy Permissions
-
-ReportMate requires **Full Disk Access** and other privacy permissions to collect comprehensive system data. We provide a Configuration Profile (`.mobileconfig`) for easy deployment:
-
-**Permissions Granted:**
-- Full Disk Access (SystemPolicyAllFiles) - Read `/Library/`, `/System/`, `/Users/`, TCC database
-- System Policy Admin Files - MDM enrollment data, configuration profiles
-
-**For Enterprise Deployment:**
-Deploy the `ReportMate-PrivacyPermissions.mobileconfig` via your MDM solution (Jamf Pro, Intune, Workspace ONE, etc.) to automatically grant permissions across all managed devices.
-
-**Full Documentation:** See [PRIVACY_PROFILE_README.md](PRIVACY_PROFILE_README.md) for:
-- Detailed permission explanations
-- MDM deployment guides
-- Team ID configuration
-- Troubleshooting steps
-- Verification commands
-
-This project represents a complete rewrite optimized for macOS while maintaining compatibility with the ReportMate ecosystem. The build system provides a complete solution for developing, testing, and distributing the ReportMate macOS client with comprehensive tooling for code signing, packaging, and deployment.
+MIT — see [LICENSE](LICENSE).

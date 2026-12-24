@@ -7,18 +7,23 @@
 //
 
 import SwiftUI
+import ReportMateXPC
 
 struct LogView: View {
     @Bindable var store: LogFileStore
     @State private var filterText: String = ""
 
+    private let logDirectory = "/Library/Managed Reports/logs"
+
     var body: some View {
         HSplitView {
             logFileList
-                .frame(minWidth: 180, idealWidth: 240, maxWidth: 300)
+                .frame(minWidth: 180, idealWidth: 240, maxWidth: 300, maxHeight: .infinity)
 
             logDetailView
+                .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - Log File List
@@ -66,6 +71,16 @@ struct LogView: View {
                 .tag(file)
             }
             .listStyle(.sidebar)
+            .frame(maxHeight: .infinity)
+            .overlay {
+                if store.logFiles.isEmpty {
+                    ContentUnavailableView {
+                        Label("No Logs Yet", systemImage: "doc.text.magnifyingglass")
+                    } description: {
+                        Text("Logs are written to \(logDirectory).")
+                    }
+                }
+            }
         }
         .onChange(of: store.selectedLog) { _, newValue in
             if let log = newValue {
@@ -114,6 +129,12 @@ struct LogView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .background(.black.opacity(0.85))
+            } else if store.logFiles.isEmpty {
+                ContentUnavailableView(
+                    "No Logs",
+                    systemImage: "doc.text",
+                    description: Text("There are no logs yet. They appear here after the first run.")
+                )
             } else {
                 ContentUnavailableView(
                     "No Log Selected",
@@ -140,17 +161,21 @@ struct LogView: View {
     }
 
     private func openLogFolder() {
-        NSWorkspace.shared.open(URL(fileURLWithPath: "/Library/Managed Reports/logs"))
+        NSWorkspace.shared.open(URL(fileURLWithPath: logDirectory))
     }
 
     // MARK: - Log Line Coloring
 
+    /// Log files are written as "[yyyy-MM-dd HH:mm:ss] LEVEL message";
+    /// LogLineLevel reads that and the console's "[LEVEL]" tags alike.
     private func colorForLogLine(_ line: String) -> Color {
-        if line.contains("[ERROR]") { return .red }
-        if line.contains("[WARNING]") { return .orange }
-        if line.contains("[SUCCESS]") { return .green }
-        if line.contains("[DEBUG]") { return .gray }
-        if line.hasPrefix("===") { return .cyan }
-        return .white
+        switch LogLineLevel.classify(line) {
+        case .error: .red
+        case .warning: .orange
+        case .success: .green
+        case .debug: .gray
+        case .header: .cyan
+        case .info: .white
+        }
     }
 }

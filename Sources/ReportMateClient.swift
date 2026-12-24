@@ -3,10 +3,15 @@ import Foundation
 import Logging
 import ReportMateLogging
 
-/// ReportMate macOS Client - Device data collection and reporting
-@main
-struct ReportMateClient: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(
+/// ReportMate macOS Client - Device data collection and reporting.
+///
+/// The command lives in a library the app's one executable runs: the
+/// LaunchDaemons start `Contents/MacOS/managedreportsrunner` with collector
+/// arguments, so macOS privacy controls see one client, the app.
+public struct ReportMateClient: AsyncParsableCommand {
+    public init() {}
+
+    public static let configuration = CommandConfiguration(
         commandName: "managedreportsrunner",
         abstract: "ReportMate - Device data collection and reporting",
         version: AppVersion.current
@@ -26,6 +31,9 @@ struct ReportMateClient: AsyncParsableCommand {
     @Flag(name: .long, help: "Transmit cached data only, do not collect new data")
     var transmitOnly: Bool = false
     
+    @Flag(name: .long, help: "Send a check-in with device identity only (no modules) and exit")
+    var hello: Bool = false
+
     @Option(name: .long, help: "Run specific module only")
     var runModule: String?
     
@@ -49,14 +57,23 @@ struct ReportMateClient: AsyncParsableCommand {
     
     @Flag(name: .long, help: "Build executable package")
     var build: Bool = false
+
+    @Option(name: .long, help: "Wait a random number of seconds, from 0 up to this many, before starting (spreads scheduled runs across the fleet)")
+    var randomDelay: Int?
     
     // MARK: - Main Execution
     
-    mutating func run() async throws {
+    public mutating func run() async throws {
         // Check for root privileges (required for system data collection and writing to /Library)
         guard getuid() == 0 else {
             fputs("ERROR: You must run this as root!\n", stderr)
             throw ExitCode.failure
+        }
+
+        // launchd has no trigger jitter, so the calendar-scheduled daemons pass
+        // --random-delay and the wait happens here rather than in a shell.
+        if let randomDelay, randomDelay > 0 {
+            try await Task.sleep(for: .seconds(Int.random(in: 0...randomDelay)))
         }
         
         // Display startup banner
@@ -213,7 +230,9 @@ struct ReportMateClient: AsyncParsableCommand {
         print("[\(timestamp)] INFO    Run Modules: \(runModules ?? "NONE")")
         
         let effectiveMode: String
-        if let module = runModule {
+        if hello {
+            effectiveMode = "Hello (identity only, no modules)"
+        } else if let module = runModule {
             effectiveMode = "Single Module: \(module)"
         } else if let modules = runModules {
             effectiveMode = "Multiple Modules: \(modules)"
@@ -340,7 +359,11 @@ struct ReportMateClient: AsyncParsableCommand {
         
         var modulesToRun: [String] = []
         
-        if let module = runModule {
+        if hello {
+            // Identity only: the envelope below is enough for the API to register the
+            // device, so it shows up seconds after install instead of after a full run.
+            print("[\(timestamp)] INFO  === HELLO CHECK-IN ===")
+        } else if let module = runModule {
             modulesToRun = [module]
             print("[\(timestamp)] INFO  === SINGLE MODULE COLLECTION ===")
         } else if let modules = runModules {
@@ -376,6 +399,29 @@ struct ReportMateClient: AsyncParsableCommand {
                 collectedData[moduleName] = data
             }
         }
+
+        // Stamp every module with the instant this run collected it.
+        //
+        // collectedAt used to be set by hand inside individual processors, and
+        // only hardware and peripherals ever did it -- so eight of ten modules
+        // reached the API with no collection time at all, while the Windows
+        // client emitted one for every module from its base model. Without it
+        // there is no way to tell a module refreshed on this run from one whose
+        // stored row has not moved in months: a module's own content timestamps
+        // report what the underlying source last wrote, not when we last looked,
+        // so a Munki installs document frozen since March reads identically
+        // whether the collector ran daily or died in the spring.
+        //
+        // Stamping here rather than in each processor is what makes it hold: a
+        // new module gets the field by existing, not by someone remembering. A
+        // processor that sets its own collectedAt keeps it, since that is the
+        // true collection instant and this is only the end of the run.
+        let collectedAtStamp = ISO8601DateFormatter().string(from: Date())
+        for (moduleName, value) in collectedData {
+            guard var dict = value as? [String: Any], dict["collectedAt"] == nil else { continue }
+            dict["collectedAt"] = collectedAtStamp
+            collectedData[moduleName] = dict
+        }
         
         // Display completion status
         let completionTimestamp = dateFormatter.string(from: Date())
@@ -386,8 +432,8 @@ struct ReportMateClient: AsyncParsableCommand {
         let osVersion = SystemUtils.getOSVersion()
         let model = SystemUtils.getHardwareModel()
         let architecture = SystemUtils.getArchitecture()
-        let deviceName = ProcessInfo.processInfo.hostName
-        
+        let deviceName = SystemUtils.getComputerName()
+
         // Use configured device ID or generate a UUID if not set
         // API requires deviceId to be in UUID format
         let finalDeviceId: String
@@ -420,7 +466,14 @@ struct ReportMateClient: AsyncParsableCommand {
             clientVersion: AppVersion.current,
             platform: "macOS",
             collectionType: "Full",
-            enabledModules: modulesToRun
+            enabledModules: modulesToRun,
+            additional: [
+                "deviceName": deviceName,
+                "manufacturer": "Apple",
+                "model": model,
+                "osVersion": osVersion,
+                "architecture": architecture
+            ]
         )
         
         // Generate event message: "Hardware, System, Network data reported"
@@ -466,7 +519,17 @@ struct ReportMateClient: AsyncParsableCommand {
             )
             events.append(summaryEvent)
         }
-        
+
+        if hello {
+            events.append(ReportMateEvent(
+                moduleId: "collection",
+                eventType: "info",
+                message: "Device checked in",
+                timestamp: Date(),
+                stringDetails: ["collectionType": "Hello"]
+            ))
+        }
+
         // Create UnifiedDevicePayload matching Windows format for API
         let unifiedPayload = UnifiedDevicePayload(
             metadata: metadata,
@@ -502,7 +565,9 @@ struct ReportMateClient: AsyncParsableCommand {
         let cacheService = CacheService()
         let apiClient = APIClient(configuration: config)
         
-        if let payloadDict = payloadDict {
+        // A hello carries no module data, so it must not replace the last real
+        // collection that --transmit-only would resend.
+        if let payloadDict = payloadDict, !hello {
             // Cache the data
             await cacheService.setCachedData(payloadDict)
             await cacheService.setLastCollectionTimestamp(Date())
@@ -1037,4 +1102,4 @@ public enum VerboseLevel: Int, Sendable {
     }
 }
 
-// Entry point handled by @main attribute
+// Entry points: Sources/Runner/main.swift and Sources/App/AppEntry.swift

@@ -234,11 +234,12 @@ if [ -z "$VERSION" ]; then
     VERSION="$(date +%Y.%m.%d.%H%M)"
 fi
 
-# Split version: 2026.03.07.1012 → MARKETING_VERSION=2026.03.07, BUILD_NUMBER=1012
-# Used to populate CFBundleShortVersionString and CFBundleVersion separately
-# so macOS About window shows "2026.03.07 (1012)" instead of a duplicate.
+# Split version: 2026.03.07.1012 → MARKETING_VERSION=2026.03.07, BUILD_NUMBER=202603071012
+# CFBundleShortVersionString shows the date; CFBundleVersion carries every digit so it
+# always increases from one build to the next. The installer compares CFBundleVersion,
+# and an HHMM-only build number would go backwards on a later day with an earlier time.
 MARKETING_VERSION="$(echo "$VERSION" | sed 's/\.[^.]*$//')"
-BUILD_NUMBER="$(echo "$VERSION" | sed 's/.*\.//')"
+BUILD_NUMBER="$(echo "$VERSION" | tr -d '.')"
 
 # Export as REPORTMATE_VERSION for envsubst substitution in scripts and build-info.yaml
 export REPORTMATE_VERSION="$VERSION"
@@ -447,7 +448,7 @@ restore_placeholders() {
 if [ "$SKIP_BUILD" = false ]; then
     log_step "Building ${PROJECT_NAME}..."
     
-    BUILD_FLAGS="-c ${CONFIGURATION}"
+    BUILD_FLAGS="-c ${CONFIGURATION} --arch arm64"
     if [ "$VERBOSE" = true ]; then
         BUILD_FLAGS="${BUILD_FLAGS} --verbose"
     fi
@@ -455,76 +456,49 @@ if [ "$SKIP_BUILD" = false ]; then
     # Pass version to Swift via environment variable
     export REPORTMATE_VERSION="$VERSION"
     
+    # Record the SDK the binaries are linked against. Some toolchains write the
+    # deployment target as the SDK version, and AppKit then keeps the pre-macOS 26
+    # window chrome (a title bar plus a small tab strip) instead of toolbar tabs.
+    SDK_VERSION="$(xcrun --show-sdk-version 2>/dev/null)"
+    if [ -n "$SDK_VERSION" ]; then
+        BUILD_FLAGS="${BUILD_FLAGS} -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker ${SDK_VERSION}"
+    fi
+
     swift build ${BUILD_FLAGS}
-    
-    if [ "$CONFIGURATION" = "release" ]; then
-        # Try arm64 first, fall back to x86_64
-        if [ -d ".build/arm64-apple-macosx/release" ]; then
-            BUILD_PATH=".build/arm64-apple-macosx/release"
-        elif [ -d ".build/x86_64-apple-macosx/release" ]; then
-            BUILD_PATH=".build/x86_64-apple-macosx/release"
-        else
-            BUILD_PATH=".build/release"
-        fi
-    else
-        if [ -d ".build/arm64-apple-macosx/debug" ]; then
-            BUILD_PATH=".build/arm64-apple-macosx/debug"
-        elif [ -d ".build/x86_64-apple-macosx/debug" ]; then
-            BUILD_PATH=".build/x86_64-apple-macosx/debug"
-        else
-            BUILD_PATH=".build/debug"
-        fi
-    fi
-    
-    EXECUTABLE_PATH="${BUILD_PATH}/${PRODUCT_NAME}"
-    
-    if [ ! -f "$EXECUTABLE_PATH" ]; then
-        log_error "Build failed - executable not found at: $EXECUTABLE_PATH"
-        exit 1
-    fi
-    
-    log_success "Build completed: ${EXECUTABLE_PATH}"
 else
     log_info "Skipping build step"
-    if [ "$CONFIGURATION" = "release" ]; then
-        BUILD_PATH=".build/arm64-apple-macosx/release"
-        [ ! -d "$BUILD_PATH" ] && BUILD_PATH=".build/release"
-    else
-        BUILD_PATH=".build/arm64-apple-macosx/debug"
-        [ ! -d "$BUILD_PATH" ] && BUILD_PATH=".build/debug"
-    fi
-    EXECUTABLE_PATH="${BUILD_PATH}/${PRODUCT_NAME}"
 fi
 
-# Copy binaries to release
+BUILD_PATH="$(swift build -c "$CONFIGURATION" --arch arm64 --show-bin-path)"
+EXECUTABLE_PATH="${BUILD_PATH}/${PRODUCT_NAME}"
+if [ ! -f "$EXECUTABLE_PATH" ]; then
+    log_error "Executable not found at: $EXECUTABLE_PATH"
+    exit 1
+fi
+if [ "$(lipo -archs "$EXECUTABLE_PATH")" != arm64 ]; then
+    log_error "Expected an arm64-only executable at: $EXECUTABLE_PATH"
+    exit 1
+fi
+
+# Stamp a copied GUI or helper binary with the SDK it was built against. The
+# -platform_version linker flag above can be lost on its way to the linker in a
+# SwiftPM build, leaving the binary marked with the 14.0 SDK, and
+# AppKit then draws the pre-macOS 26 window chrome. vtool rewrites the load
+# command after linking, before signing, which always takes.
+stamp_build_version() {
+    local bin="$1"
+    local sdk
+    sdk="$(xcrun --show-sdk-version 2>/dev/null)"
+    [ -n "$sdk" ] || { log_warn "No SDK version from xcrun; ${bin} keeps its linked build version"; return 0; }
+    vtool -set-build-version macos 14.0 "$sdk" -replace -output "${bin}.stamped" "$bin" \
+        && mv "${bin}.stamped" "$bin" \
+        || { log_error "vtool could not stamp ${bin}"; exit 1; }
+}
+
+# Copy the one executable to release. It is the app's CFBundleExecutable and
+# also the helper, the usage watcher and the collector (Sources/App/AppEntry.swift).
 cp "$EXECUTABLE_PATH" "${DIST_DIR}/${PRODUCT_NAME}"
-
-# Copy app usage watcher binary if it was built
-APPUSAGE_PATH="${BUILD_PATH}/reportmate-appusage"
-if [ -f "$APPUSAGE_PATH" ]; then
-    cp "$APPUSAGE_PATH" "${DIST_DIR}/reportmate-appusage"
-    log_success "App usage watcher binary copied to release"
-else
-    log_warn "reportmate-appusage not found at: $APPUSAGE_PATH (usage watcher will not be packaged)"
-fi
-
-# Copy GUI app binary if it was built
-GUI_APP_PATH="${BUILD_PATH}/ReportMateApp"
-if [ -f "$GUI_APP_PATH" ]; then
-    cp "$GUI_APP_PATH" "${DIST_DIR}/ReportMateApp"
-    log_success "GUI app binary copied to dist"
-else
-    log_warn "ReportMateApp not found at: $GUI_APP_PATH (GUI will not be packaged)"
-fi
-
-# Copy privileged helper binary if it was built
-HELPER_PATH="${BUILD_PATH}/ReportMateHelper"
-if [ -f "$HELPER_PATH" ]; then
-    cp "$HELPER_PATH" "${DIST_DIR}/ReportMateHelper"
-    log_success "Privileged helper binary copied to dist"
-else
-    log_warn "ReportMateHelper not found at: $HELPER_PATH (helper will not be packaged)"
-fi
+stamp_build_version "${DIST_DIR}/${PRODUCT_NAME}"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # CODE SIGNING
@@ -569,28 +543,7 @@ if [ "$SIGN" = true ]; then
     fi
     
     codesign "${CODESIGN_ARGS[@]}" "${DIST_DIR}/${PRODUCT_NAME}"
-    
-    # Sign app usage watcher if present
-    if [ -f "${DIST_DIR}/reportmate-appusage" ]; then
-        codesign "${CODESIGN_ARGS[@]}" "${DIST_DIR}/reportmate-appusage"
-        codesign --verify --verbose=2 "${DIST_DIR}/reportmate-appusage"
-        log_success "App usage watcher signed"
-    fi
-    
-    # Sign GUI app if present
-    if [ -f "${DIST_DIR}/ReportMateApp" ]; then
-        codesign "${CODESIGN_ARGS[@]}" "${DIST_DIR}/ReportMateApp"
-        codesign --verify --verbose=2 "${DIST_DIR}/ReportMateApp"
-        log_success "GUI app signed"
-    fi
-    
-    # Sign helper if present
-    if [ -f "${DIST_DIR}/ReportMateHelper" ]; then
-        codesign "${CODESIGN_ARGS[@]}" "${DIST_DIR}/ReportMateHelper"
-        codesign --verify --verbose=2 "${DIST_DIR}/ReportMateHelper"
-        log_success "Helper binary signed"
-    fi
-    
+
     # Verify signature
     codesign --verify --verbose=2 "${DIST_DIR}/${PRODUCT_NAME}"
     log_success "Code signing complete"
@@ -625,64 +578,18 @@ if [ "$SKIP_PKG" = false ]; then
     mkdir -p "$PACKAGE_ROOT/usr/local/reportmate"
     mkdir -p "$PACKAGE_ROOT/Library/Managed Reports/logs"
     mkdir -p "$PACKAGE_ROOT/etc/paths.d"
-    
-    # Add reportmate to PATH
-    echo "/usr/local/reportmate" > "$PACKAGE_ROOT/etc/paths.d/reportmate"
-    
-    # Copy CLI executable to app bundle
-    cp "${DIST_DIR}/${PRODUCT_NAME}" "$APP_MACOS/"
-    
-    # Copy GUI executable to app bundle (CFBundleExecutable)
-    GUI_EXECUTABLE="${BUILD_PATH}/ReportMateApp"
-    if [ -f "$GUI_EXECUTABLE" ]; then
-        cp "$GUI_EXECUTABLE" "$APP_MACOS/ReportMateApp"
-        log_success "GUI app binary copied to app bundle"
-    else
-        log_warn "ReportMateApp not found at: $GUI_EXECUTABLE (GUI will not be available)"
-    fi
-    
-    # Copy privileged helper binary to app bundle
-    HELPER_EXECUTABLE="${BUILD_PATH}/ReportMateHelper"
-    if [ -f "$HELPER_EXECUTABLE" ]; then
-        cp "$HELPER_EXECUTABLE" "$APP_MACOS/ReportMateHelper"
-        log_success "Helper binary copied to app bundle"
-        
-        # Copy helper LaunchDaemon plist into app bundle for SMAppService registration.
-        # The plist is optional and not produced by this build; guard the copy so a
-        # successfully built helper binary doesn't abort packaging when it's absent.
-        HELPER_LD_DIR="${APP_CONTENTS}/Library/LaunchDaemons"
-        HELPER_LD_PLIST="${BUILD_DIR}/launchdaemons/com.github.reportmate.helper.plist"
-        if [ -f "$HELPER_LD_PLIST" ]; then
-            mkdir -p "$HELPER_LD_DIR"
-            cp "$HELPER_LD_PLIST" "$HELPER_LD_DIR/"
-            log_success "Helper LaunchDaemon plist copied to app bundle"
-        else
-            log_warn "Helper LaunchDaemon plist not found at: $HELPER_LD_PLIST (SMAppService registration skipped)"
-        fi
-    else
-        log_warn "ReportMateHelper not found at: $HELPER_EXECUTABLE (privileged helper will not be available)"
-    fi
-    
-    # Create wrapper script for CLI access from /usr/local/reportmate/
-    cat > "$PACKAGE_ROOT/usr/local/reportmate/managedreportsrunner" << 'WRAPPER'
-#!/bin/sh
-# ReportMate CLI wrapper — forwards to app bundle in /Applications/Utilities/
-exec "/Applications/Utilities/Managed Reports Runner.app/Contents/MacOS/managedreportsrunner" "$@"
-WRAPPER
-    chmod 755 "$PACKAGE_ROOT/usr/local/reportmate/managedreportsrunner"
 
-    # ═══════════════════════════════════════════════════════════════════════════
-    # APP USAGE WATCHER BINARY
-    # ═══════════════════════════════════════════════════════════════════════════
-
-    if [ -f "${DIST_DIR}/reportmate-appusage" ]; then
-        log_info "Bundling app usage watcher..."
-        cp "${DIST_DIR}/reportmate-appusage" "$PACKAGE_ROOT/usr/local/reportmate/reportmate-appusage"
-        chmod 755 "$PACKAGE_ROOT/usr/local/reportmate/reportmate-appusage"
-        log_success "App usage watcher bundled: reportmate-appusage"
-    else
-        log_warn "reportmate-appusage not in release, watcher will not be included in package"
-    fi
+    # Put the app's executable on PATH, so `managedreportsrunner` runs the real
+    # binary with no symlink or wrapper in between
+    echo "/Applications/Utilities/Managed Reports Runner.app/Contents/MacOS" > "$PACKAGE_ROOT/etc/paths.d/reportmate"
+    
+    # The bundle's one Mach-O, CFBundleExecutable. Its arguments choose the
+    # role: none opens the window, --helper serves the privileged XPC helper,
+    # --appusage runs the usage watcher, anything else is the collector. One
+    # executable is one row in Privacy & Security and one PPPC grant.
+    cp "${DIST_DIR}/${PRODUCT_NAME}" "$APP_MACOS/${PRODUCT_NAME}"
+    chmod 755 "$APP_MACOS/${PRODUCT_NAME}"
+    log_success "App executable copied: Contents/MacOS/${PRODUCT_NAME}"
 
     # ═══════════════════════════════════════════════════════════════════════════
     # OSQUERY MACADMINS EXTENSION
@@ -744,7 +651,7 @@ WRAPPER
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleExecutable</key>
-    <string>ReportMateApp</string>
+    <string>${PRODUCT_NAME}</string>
     <key>CFBundleIconFile</key>
     <string>ReportMate</string>
     <key>CFBundleIconName</key>
@@ -777,266 +684,145 @@ EOF
     echo "APPL????" > "$APP_CONTENTS/PkgInfo"
     
     # ═══════════════════════════════════════════════════════════════════════════
-    # LAUNCHDAEMONS (embedded in app bundle like Outset)
+    # LAUNCHDAEMONS (embedded in the app bundle, registered with SMAppService)
     # ═══════════════════════════════════════════════════════════════════════════
-    
-    # Hourly daemon - security, network, management
-    cat > "$APP_LAUNCHDAEMONS/com.github.reportmate.hourly.plist" << 'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.github.reportmate.hourly</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/Applications/Utilities/Managed Reports Runner.app/Contents/MacOS/managedreportsrunner</string>
-        <string>--run-modules</string>
-        <string>security,network,management,hardware</string>
-        <string>--storage-mode</string>
-        <string>quick</string>
-    </array>
-    <key>StartInterval</key>
-    <integer>3600</integer>
-    <key>RunAtLoad</key>
-    <false/>
-    <key>StandardOutPath</key>
-    <string>/Library/Managed Reports/logs/launchd-com.github.reportmate.hourly.log</string>
-    <key>StandardErrorPath</key>
-    <string>/Library/Managed Reports/logs/launchd-com.github.reportmate.hourly.log</string>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>PATH</key>
-        <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-    </dict>
-    <key>Nice</key>
-    <integer>10</integer>
-    <key>ProcessType</key>
-    <string>Background</string>
-    <key>AbandonProcessGroup</key>
-    <true/>
-    <key>AssociatedBundleIdentifiers</key>
-    <string>com.github.reportmate</string>
-</dict>
-</plist>
-EOF
-
-    # 4-hourly daemon - applications, inventory, system, identity
-    cat > "$APP_LAUNCHDAEMONS/com.github.reportmate.fourhourly.plist" << 'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.github.reportmate.fourhourly</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/Applications/Utilities/Managed Reports Runner.app/Contents/MacOS/managedreportsrunner</string>
-        <string>--run-modules</string>
-        <string>applications,inventory,system,identity,peripherals</string>
-    </array>
-    <key>StartInterval</key>
-    <integer>14400</integer>
-    <key>RunAtLoad</key>
-    <false/>
-    <key>StandardOutPath</key>
-    <string>/Library/Managed Reports/logs/launchd-com.github.reportmate.fourhourly.log</string>
-    <key>StandardErrorPath</key>
-    <string>/Library/Managed Reports/logs/launchd-com.github.reportmate.fourhourly.log</string>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>PATH</key>
-        <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-    </dict>
-    <key>Nice</key>
-    <integer>10</integer>
-    <key>ProcessType</key>
-    <string>Background</string>
-    <key>AbandonProcessGroup</key>
-    <true/>
-    <key>AssociatedBundleIdentifiers</key>
-    <string>com.github.reportmate</string>
-</dict>
-</plist>
-EOF
-
-    # Daily daemon - hardware deep scan, in the hour after 09:00.
     #
-    # StartCalendarInterval fires at the same absolute instant on every Mac,
-    # so a fixed 09:00 puts the whole fleet on the API in one minute. The
-    # hourly and fourhourly daemons do not have this problem -- StartInterval
-    # counts from daemon load, which is boot time, and that is already spread
-    # across the fleet. Same random-sleep wrapper the allmodules job uses.
-    cat > "$APP_LAUNCHDAEMONS/com.github.reportmate.daily.plist" << 'EOF'
+    # Each plist names the app's own executable through BundleProgram, relative
+    # to the bundle, with a role or collector flag in ProgramArguments (whose
+    # first element is argv[0]). The postinstall registers them all with
+    # `managedreportsrunner --register-daemons`, so launchd attributes every job
+    # to com.github.reportmate and nothing is copied to /Library/LaunchDaemons.
+    # No job goes through /bin/sh: the calendar jobs spread themselves across
+    # the fleet with the collector's --random-delay.
+
+    # write_daemon_plist <label> <schedule-and-extra-keys-xml> <argument>...
+    write_daemon_plist() {
+        local label="$1" extra="$2"
+        shift 2
+        local args="        <string>${PRODUCT_NAME}</string>"
+        local arg
+        for arg in "$@"; do
+            args="${args}
+        <string>${arg}</string>"
+        done
+        cat > "$APP_LAUNCHDAEMONS/${label}.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.github.reportmate.daily</string>
+    <string>${label}</string>
+    <key>BundleProgram</key>
+    <string>Contents/MacOS/${PRODUCT_NAME}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/bin/sh</string>
-        <string>-c</string>
-        <string>sleep $(/usr/bin/jot -r 1 0 3540); exec "/Applications/Utilities/Managed Reports Runner.app/Contents/MacOS/managedreportsrunner" --run-modules hardware --storage-mode deep</string>
+${args}
     </array>
-    <key>StartCalendarInterval</key>
+${extra}
+    <key>AssociatedBundleIdentifiers</key>
+    <string>${BUNDLE_ID}</string>
+</dict>
+</plist>
+EOF
+        plutil -lint -s "$APP_LAUNCHDAEMONS/${label}.plist" || { log_error "Invalid LaunchDaemon plist: ${label}"; exit 1; }
+    }
+
+    # Background jobs: a launchd log per label, a low priority and a PATH.
+    background_keys() {
+        cat << EOF
+    <key>StandardOutPath</key>
+    <string>/Library/Managed Reports/logs/launchd-$1.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Managed Reports/logs/launchd-$1.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>Nice</key>
+    <integer>10</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+EOF
+    }
+    collector_keys() {
+        background_keys "$1"
+        cat << EOF
+    <key>RunAtLoad</key>
+    <false/>
+    <key>AbandonProcessGroup</key>
+    <true/>
+EOF
+    }
+
+    # Hourly: security, network, management and a quick hardware snapshot
+    write_daemon_plist com.github.reportmate.hourly "    <key>StartInterval</key>
+    <integer>3600</integer>
+$(collector_keys com.github.reportmate.hourly)" \
+        --run-modules security,network,management,hardware --storage-mode quick
+
+    # Four-hourly: applications, inventory, system, identity, peripherals
+    write_daemon_plist com.github.reportmate.fourhourly "    <key>StartInterval</key>
+    <integer>14400</integer>
+$(collector_keys com.github.reportmate.fourhourly)" \
+        --run-modules applications,inventory,system,identity,peripherals
+
+    # Daily hardware deep scan, in the hour after 09:00. StartCalendarInterval
+    # fires at the same instant on every Mac, so a fixed 09:00 would put the
+    # whole fleet on the API in one minute; --random-delay spreads it over the
+    # hour. The StartInterval jobs need no jitter: they count from daemon load,
+    # which is boot time, already spread across the fleet.
+    write_daemon_plist com.github.reportmate.daily "    <key>StartCalendarInterval</key>
     <dict>
         <key>Hour</key>
         <integer>9</integer>
         <key>Minute</key>
         <integer>0</integer>
     </dict>
-    <key>RunAtLoad</key>
-    <false/>
-    <key>StandardOutPath</key>
-    <string>/Library/Managed Reports/logs/launchd-com.github.reportmate.daily.log</string>
-    <key>StandardErrorPath</key>
-    <string>/Library/Managed Reports/logs/launchd-com.github.reportmate.daily.log</string>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>PATH</key>
-        <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-    </dict>
-    <key>Nice</key>
-    <integer>10</integer>
-    <key>ProcessType</key>
-    <string>Background</string>
-    <key>AbandonProcessGroup</key>
-    <true/>
-    <key>AssociatedBundleIdentifiers</key>
-    <string>com.github.reportmate</string>
-</dict>
-</plist>
-EOF
+$(collector_keys com.github.reportmate.daily)" \
+        --run-modules hardware --storage-mode deep --random-delay 3540
 
-    # All-modules daemon - full collection once daily in the 04:00-06:00 window.
-    # Full collection is expensive, so it must not run on a rolling StartInterval
-    # that drifts into working hours. launchd has no native trigger jitter, so the
-    # job is wrapped in a short shell that sleeps a random slice of the window;
-    # that spreads the fleet instead of every device hitting the API at 04:00.
-    cat > "$APP_LAUNCHDAEMONS/com.github.reportmate.allmodules.plist" << 'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.github.reportmate.allmodules</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/bin/sh</string>
-        <string>-c</string>
-        <string>sleep $(/usr/bin/jot -r 1 0 7200); exec "/Applications/Utilities/Managed Reports Runner.app/Contents/MacOS/managedreportsrunner"</string>
-    </array>
-    <key>StartCalendarInterval</key>
+    # All modules once a day, spread across the 04:00-06:00 window. Full
+    # collection is expensive, so it must not drift into working hours on a
+    # rolling StartInterval.
+    write_daemon_plist com.github.reportmate.allmodules "    <key>StartCalendarInterval</key>
     <dict>
         <key>Hour</key>
         <integer>4</integer>
         <key>Minute</key>
         <integer>0</integer>
     </dict>
-    <key>RunAtLoad</key>
-    <false/>
-    <key>StandardOutPath</key>
-    <string>/Library/Managed Reports/logs/launchd-com.github.reportmate.allmodules.log</string>
-    <key>StandardErrorPath</key>
-    <string>/Library/Managed Reports/logs/launchd-com.github.reportmate.allmodules.log</string>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>PATH</key>
-        <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-    </dict>
-    <key>Nice</key>
-    <integer>10</integer>
-    <key>ProcessType</key>
-    <string>Background</string>
-    <key>AbandonProcessGroup</key>
-    <true/>
-    <key>AssociatedBundleIdentifiers</key>
-    <string>com.github.reportmate</string>
-</dict>
-</plist>
-EOF
+$(collector_keys com.github.reportmate.allmodules)" \
+        --random-delay 7200
 
-    # Installs daemon - no schedule of its own. The Munki postflight kickstarts
-    # it so the installs module runs under launchd instead of as a child of
+    # Installs: no schedule of its own. The Munki postflight kickstarts it so
+    # the installs module runs under launchd instead of as a child of
     # managedsoftwareupdate: Munki's own daemons do not set AbandonProcessGroup,
     # so launchd kills everything in that process group the moment the Munki
     # run ends, and a nohup'd runner died before it could log a line.
-    cat > "$APP_LAUNCHDAEMONS/com.github.reportmate.installs.plist" << 'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.github.reportmate.installs</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/Applications/Utilities/Managed Reports Runner.app/Contents/MacOS/managedreportsrunner</string>
-        <string>--run-modules</string>
-        <string>installs</string>
-        <string>--force</string>
-    </array>
-    <key>RunAtLoad</key>
-    <false/>
-    <key>StandardOutPath</key>
-    <string>/Library/Managed Reports/logs/launchd-com.github.reportmate.installs.log</string>
-    <key>StandardErrorPath</key>
-    <string>/Library/Managed Reports/logs/launchd-com.github.reportmate.installs.log</string>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>PATH</key>
-        <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-    </dict>
-    <key>Nice</key>
-    <integer>10</integer>
-    <key>ProcessType</key>
-    <string>Background</string>
-    <key>AbandonProcessGroup</key>
-    <true/>
-    <key>AssociatedBundleIdentifiers</key>
-    <string>com.github.reportmate</string>
-</dict>
-</plist>
-EOF
+    write_daemon_plist com.github.reportmate.installs "$(collector_keys com.github.reportmate.installs)" \
+        --run-modules installs --force
 
-    # App usage watcher daemon - persistent background process for tracking app launches
-    if [ -f "${DIST_DIR}/reportmate-appusage" ]; then
-        cat > "$APP_LAUNCHDAEMONS/com.github.reportmate.appusage.plist" << 'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.github.reportmate.appusage</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/usr/local/reportmate/reportmate-appusage</string>
-    </array>
-    <key>RunAtLoad</key>
+    # App usage watcher: a persistent process recording app launches and quits
+    write_daemon_plist com.github.reportmate.appusage "    <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
     <true/>
-    <key>StandardOutPath</key>
-    <string>/Library/Managed Reports/logs/launchd-com.github.reportmate.appusage.log</string>
-    <key>StandardErrorPath</key>
-    <string>/Library/Managed Reports/logs/launchd-com.github.reportmate.appusage.log</string>
-    <key>EnvironmentVariables</key>
+$(background_keys com.github.reportmate.appusage)" \
+        --appusage
+
+    # Privileged helper: launchd starts it on demand when the window connects
+    # to its Mach service. It accepts only this app's own signed executable.
+    # Standard priority and no launchd log, as before: a run the window starts
+    # through it should not be throttled.
+    write_daemon_plist com.github.reportmate.helper "    <key>MachServices</key>
     <dict>
-        <key>PATH</key>
-        <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-    </dict>
-    <key>Nice</key>
-    <integer>10</integer>
-    <key>ProcessType</key>
-    <string>Background</string>
-    <key>AssociatedBundleIdentifiers</key>
-    <string>com.github.reportmate</string>
-</dict>
-</plist>
-EOF
-        log_success "App usage watcher LaunchDaemon plist created"
-    fi
+        <key>com.github.reportmate.helper</key>
+        <true/>
+    </dict>" \
+        --helper
+
+    log_success "LaunchDaemon plists created in Contents/Library/LaunchDaemons"
 
     # ═══════════════════════════════════════════════════════════════════════════
     # MODULE SCHEDULES CONFIGURATION
@@ -1082,7 +868,7 @@ EOF
     # APP ICON (Liquid Glass / Tahoe icon pipeline for macOS Sequoia+)
     # ═══════════════════════════════════════════════════════════════════════════
 
-    ICON_SOURCE="${RESOURCES_DIR}/ReportMate.icon"
+    ICON_SOURCE="${SCRIPT_DIR}/Resources/ReportMate.icon"
     ICON_BUILD_DIR="${BUILD_DIR}/actool-out"
     mkdir -p "$ICON_BUILD_DIR"
 
@@ -1100,13 +886,14 @@ EOF
             --app-icon "ReportMate" \
             --output-partial-info-plist "${ICON_BUILD_DIR}/partial-info.plist" \
             --warnings --errors \
-            "$ICON_SOURCE" > /dev/null
+            "$ICON_SOURCE" > "${ICON_BUILD_DIR}/actool.log" 2>&1 || true
 
         if [ -f "${ICON_BUILD_DIR}/Assets.car" ]; then
             cp "${ICON_BUILD_DIR}/Assets.car" "$APP_RESOURCES/Assets.car"
             log_success "Icon compiled: Assets.car"
         else
-            log_error "actool did not produce Assets.car"
+            log_error "actool did not produce Assets.car ($(xcrun actool --version 2>/dev/null | tr '\n' ' '))"
+            cat "${ICON_BUILD_DIR}/actool.log" >&2
             exit 1
         fi
 
@@ -1116,8 +903,8 @@ EOF
             log_success "Icon compiled: ReportMate.icns (legacy fallback)"
         fi
     else
-        log_warn "Icon bundle not found at: ${ICON_SOURCE}"
-        log_warn "Build will continue without an app icon. Create build/resources/ReportMate.icon to add one."
+        log_error "Icon bundle not found at: ${ICON_SOURCE}"
+        exit 1
     fi
 
     # NOTE: The preference plist is NOT included in the package payload.
@@ -1160,21 +947,9 @@ EOF
             CODESIGN_ARGS+=(--verbose)
         fi
         
-        # Sign the CLI executable
+        # Sign the one executable, then the bundle (which seals the plists)
         codesign "${CODESIGN_ARGS[@]}" "$APP_MACOS/${PRODUCT_NAME}"
-        
-        # Sign the GUI executable (if present)
-        if [ -f "$APP_MACOS/ReportMateApp" ]; then
-            codesign "${CODESIGN_ARGS[@]}" "$APP_MACOS/ReportMateApp"
-            log_success "GUI app binary signed"
-        fi
-        
-        # Sign the helper executable (if present)
-        if [ -f "$APP_MACOS/ReportMateHelper" ]; then
-            codesign "${CODESIGN_ARGS[@]}" "$APP_MACOS/ReportMateHelper"
-            log_success "Helper binary signed"
-        fi
-        
+
         # Sign the app bundle
         codesign "${CODESIGN_ARGS[@]}" --deep "$APP_BUNDLE"
         
@@ -1301,9 +1076,8 @@ else
     log_message "osquery already present at $EXISTING_OSQUERY; leaving it as is"
 fi
 
-# Make extension and watcher executable
+# Make the extension executable
 chmod 755 /usr/local/reportmate/macadmins_extension.ext 2>/dev/null
-chmod 755 /usr/local/reportmate/reportmate-appusage 2>/dev/null
 
 # ═══════════════════════════════════════════════════════════════════════════
 # CLEAN UP OLD APP LOCATION AND DUPLICATE COPIES
@@ -1337,78 +1111,162 @@ unsetopt NULL_GLOB 2>/dev/null
 # Register app bundle at new location
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister "${APP_PATH}"
 
-# LaunchDaemons to install
-DAEMONS=(
-    "com.github.reportmate.hourly.plist"
-    "com.github.reportmate.fourhourly.plist"
-    "com.github.reportmate.daily.plist"
-    "com.github.reportmate.allmodules.plist"
-    "com.github.reportmate.installs.plist"
-    "com.github.reportmate.appusage.plist"
+# ═══════════════════════════════════════════════════════════════════════════
+# ONE EXECUTABLE, NO SYMLINKS
+# ═══════════════════════════════════════════════════════════════════════════
+# Contents/MacOS/managedreportsrunner is the bundle's only Mach-O. Remove what
+# earlier layouts left behind: the separate GUI and helper binaries (extra files
+# in Contents/MacOS also break the bundle's seal), the PATH symlink and wrapper,
+# and the standalone usage watcher.
+RUNNER="${APP_ROOT}/MacOS/managedreportsrunner"
+for retired in "${APP_ROOT}/MacOS/ReportMateApp" "${APP_ROOT}/MacOS/ReportMateHelper" \
+               /usr/local/bin/managedreportsrunner \
+               /usr/local/reportmate/managedreportsrunner \
+               /usr/local/reportmate/reportmate-appusage; do
+    if [ -e "$retired" ] || [ -L "$retired" ]; then
+        log_message "Removing retired ${retired}"
+        rm -f "$retired"
+    fi
+done
+
+# ═══════════════════════════════════════════════════════════════════════════
+# LAUNCHDAEMONS (registered from the app bundle with SMAppService)
+# ═══════════════════════════════════════════════════════════════════════════
+LABELS=(
+    com.github.reportmate.hourly
+    com.github.reportmate.fourhourly
+    com.github.reportmate.daily
+    com.github.reportmate.allmodules
+    com.github.reportmate.installs
+    com.github.reportmate.appusage
+    com.github.reportmate.helper
 )
 
-# Remove legacy daemons (boot removed 2026.02, 12hourly renamed to allmodules 2026.02)
-for legacy in "com.github.reportmate.plist" "com.github.reportmate.boot.plist" "com.github.reportmate.12hourly.plist"; do
-    if [ -e "${LD_ROOT}/${legacy}" ]; then
-        log_message "Removing legacy daemon: ${legacy}"
-        /bin/launchctl bootout system "${LD_ROOT}/${legacy}" 2>/dev/null
-        rm -f "${LD_ROOT}/${legacy}"
+# Earlier releases copied the plists to /Library/LaunchDaemons. A job loaded
+# from there under the same label would shadow the registered one, so unload
+# and delete every copy (boot removed 2026.02, 12hourly renamed 2026.02).
+for label in com.github.reportmate com.github.reportmate.boot com.github.reportmate.12hourly ${LABELS}; do
+    if [ -e "${LD_ROOT}/${label}.plist" ]; then
+        log_message "Removing legacy daemon: ${label}.plist"
+        /bin/launchctl bootout system "${LD_ROOT}/${label}.plist" 2>/dev/null
+        rm -f "${LD_ROOT}/${label}.plist"
     fi
 done
 
-# Unload existing and install new daemons
-for daemon in ${DAEMONS}; do
-    daemon_path="${LD_ROOT}/${daemon}"
-    if [ -e "${daemon_path}" ]; then
-        /bin/launchctl bootout system "${daemon_path}" 2>/dev/null
-        rm -f "${daemon_path}"
-    fi
+# A `launchctl disable` is recorded in launchd's own override database
+# (/var/db/com.apple.xpc.launchd/disabled.plist), keyed by label, and outlives
+# the plist. Anyone who ever disabled a daemon to chase a performance problem
+# would silently never get it back, so clear the override before registering.
+for label in ${LABELS}; do
+    /bin/launchctl enable "system/${label}" 2>/dev/null
 done
 
-for daemon in ${DAEMONS}; do
-    source_path="${APP_ROOT}/Library/LaunchDaemons/${daemon}"
-    dest_path="${LD_ROOT}/${daemon}"
-    label="${daemon%.plist}"
+daemon_ready() {
+    local label="$1" source="${APP_ROOT}/Library/LaunchDaemons/$1.plist"
+    local job executable definition expected actual
+    job=$(/bin/launchctl print "system/$label" 2>/dev/null) || return 1
+    if [[ "$job" == *"program = $RUNNER"$'\n'* ]]; then
+        executable="$RUNNER"
+    elif [[ "$job" == *"program identifier = Contents/MacOS/managedreportsrunner (mode:"* &&
+            "$job" == *"parent bundle identifier = com.github.reportmate"$'\n'* ]]; then
+        executable=managedreportsrunner
+    else
+        return 1
+    fi
 
-    if [ -e "${source_path}" ]; then
-        log_message "Installing: ${daemon}"
-        cp "${source_path}" "${dest_path}"
-        chmod 644 "${dest_path}"
-        chown root:wheel "${dest_path}"
+    definition=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$source") || return 1
+    expected=$(printf '%s\n' "$definition" | /usr/bin/awk -v executable="$executable" '
+        /^    / { if (++count == 1) print executable; else print substr($0, 5) }
+        END { if (count == 0) exit 1 }
+    ') || return 1
+    actual=$(printf '%s\n' "$job" | /usr/bin/awk '
+        /^\targuments = [{]$/ { arguments = 1; next }
+        arguments && /^\t\t/ { print substr($0, 3); next }
+        arguments { exit }
+    ')
+    [[ "$actual" == "$expected" ]]
+}
 
-        # A `launchctl disable` is recorded in launchd's own override database
-        # (/var/db/com.apple.xpc.launchd/disabled.plist), keyed by label. That
-        # record is independent of the plist file, so removing and reinstalling
-        # the plist does not clear it, and bootstrap then fails with EIO for the
-        # life of the machine. Anyone who ever disabled a daemon to chase a
-        # performance problem would silently never get it back. Clear the
-        # override before bootstrapping.
-        /bin/launchctl enable "system/${label}" 2>/dev/null
+log_daemon_state() {
+    local label="$1" job
+    if job=$(/bin/launchctl print "system/$label" 2>&1); then
+        printf '%s\n' "$job" | /usr/bin/awk -v label="$label" '
+            /^\t(state|program|program identifier|parent bundle identifier|last exit code) = / {
+                print label ": " substr($0, 2)
+            }
+        '
+    else
+        log_message "$label: launchctl print: $job"
+    fi
+}
 
-        if /bin/launchctl bootstrap system "${dest_path}" 2>/dev/null; then
-            log_message "Loaded: ${label}"
-        else
-            # Do not fail the install over one daemon, but never swallow it
-            # either - a daemon that silently fails to load is a module that
-            # silently stops being collected.
-            log_message "WARNING: failed to load ${label} - collection scheduled by this daemon will not run"
+# Recover a missing label with the same app-bundled definition as a regular
+# system LaunchDaemon. Do not replace any jobs already loaded from the bundle.
+recover_daemon() {
+    local label="$1" source="${APP_ROOT}/Library/LaunchDaemons/$1.plist"
+    local destination="${LD_ROOT}/$1.plist" stage attempt output
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "$source")" == "$label" &&
+       "$(/usr/libexec/PlistBuddy -c 'Print :BundleProgram' "$source")" == Contents/MacOS/managedreportsrunner ]] || return 1
+    stage=$(/usr/bin/mktemp -d "${LD_ROOT}/.reportmate.XXXXXX") || return 1
+    if ! /bin/cp "$source" "$stage/job.plist" ||
+       ! /usr/libexec/PlistBuddy -c 'Delete :BundleProgram' "$stage/job.plist" ||
+       ! /usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 $RUNNER" "$stage/job.plist" ||
+       ! /usr/bin/plutil -lint "$stage/job.plist" >/dev/null ||
+       ! /usr/sbin/chown root:wheel "$stage/job.plist" ||
+       ! /bin/chmod 644 "$stage/job.plist" ||
+       ! /bin/mv -f "$stage/job.plist" "$destination"; then
+        [[ ! -f "$stage/job.plist" ]] || /bin/rm "$stage/job.plist"
+        /bin/rmdir "$stage"
+        return 1
+    fi
+    /bin/rmdir "$stage"
+
+    /bin/launchctl bootout "system/$label" 2>/dev/null || true
+    for attempt in {1..10}; do
+        output=$(/bin/launchctl bootstrap system "$destination" 2>&1)
+        if daemon_ready "$label"; then
+            log_message "Recovered $label from the bundled job definition"
+            return 0
+        fi
+        log_message "$label: recovery attempt $attempt did not load the job: $output"
+        if (( attempt < 10 )); then /bin/sleep 1; fi
+    done
+    return 1
+}
+
+registration_output=$("$RUNNER" --register-daemons 2>&1)
+registration_status=$?
+if [[ -n "$registration_output" ]]; then
+    printf '%s\n' "$registration_output"
+fi
+# Approval is an operator decision. A waiting job must not be installed by a
+# different mechanism that would avoid that decision.
+if [[ "$registration_output" == *"waiting for approval in Login Items"* ]]; then
+    log_message "ERROR: ReportMate LaunchDaemons require Login Items approval"
+    exit 1
+fi
+if (( registration_status != 0 )); then
+    log_message "Bundled registration returned status $registration_status; checking each launchd job"
+fi
+
+unavailable=()
+for label in ${LABELS}; do
+    if ! daemon_ready "$label"; then
+        log_daemon_state "$label"
+        if ! recover_daemon "$label"; then
+            log_daemon_state "$label"
+            unavailable+=("$label")
         fi
     fi
 done
+if (( ${#unavailable[@]} > 0 )); then
+    log_message "ERROR: Required ReportMate LaunchDaemons are unavailable: ${unavailable[*]}"
+    exit 1
+fi
+log_message "Verified all ${#LABELS[@]} ReportMate LaunchDaemons"
 
-# Make wrapper executable
-chmod 755 /usr/local/reportmate/managedreportsrunner 2>/dev/null
-
-# Create/update symlink in /usr/local/bin to ensure the latest binary is used
-# This handles upgrades where an old binary might exist in /usr/local/bin
-log_message "Creating symlink in /usr/local/bin..."
-mkdir -p /usr/local/bin
-rm -f /usr/local/bin/managedreportsrunner 2>/dev/null
-ln -sf "${APP_PATH}/Contents/MacOS/managedreportsrunner" /usr/local/bin/managedreportsrunner
-log_message "Symlink created: /usr/local/bin/managedreportsrunner -> ${APP_PATH}/Contents/MacOS/managedreportsrunner"
-
-# PATH entry (keep for backward compatibility with wrapper)
-echo "/usr/local/reportmate" > /etc/paths.d/reportmate 2>/dev/null
+# PATH entry: the app's own executable, with no symlink or wrapper in between
+echo "${APP_ROOT}/MacOS" > /etc/paths.d/reportmate 2>/dev/null
 
 # ═══════════════════════════════════════════════════════════════════════════
 # MUNKI POSTFLIGHT INTEGRATION
@@ -1439,8 +1297,28 @@ if [ -d "$MUNKI_DIR" ]; then
         fi
     done
 
-    # Backup existing postflight if it exists and isn't our wrapper
-    if [ -f "$POSTFLIGHT" ]; then
+    is_ours() { grep -q "Deployed by: ReportMate macOS Client" "$1" 2>/dev/null; }
+
+    # Some tools (Zentral, Sal) put a runner in the postflight slot that executes
+    # everything in postflight.d/ itself.
+    is_runner() { [ -f "$1" ] && ! is_ours "$1" && grep -q "postflight\.d" "$1" 2>/dev/null; }
+
+    # Earlier versions moved such a runner into postflight.d/, where it runs
+    # itself without end. Put it back, or set it aside if the slot is taken.
+    for name in munkireport.sh sal.sh original.sh 00-original.sh; do
+        moved="${POSTFLIGHT_D}/${name}"
+        is_runner "$moved" || continue
+        if [ ! -f "$POSTFLIGHT" ] || is_ours "$POSTFLIGHT"; then
+            log_message "Moving the postflight runner back from postflight.d/${name}"
+            mv -f "$moved" "$POSTFLIGHT"
+        else
+            log_message "Setting aside the extra postflight runner postflight.d/${name}"
+            mv -f "$moved" "${MUNKI_DIR}/postflight-${name}.disabled"
+        fi
+    done
+
+    # Backup existing postflight if it exists and isn't our wrapper or a runner
+    if [ -f "$POSTFLIGHT" ] && ! is_runner "$POSTFLIGHT"; then
         if ! grep -q "Deployed by: ReportMate macOS Client" "$POSTFLIGHT" 2>/dev/null; then
             # Identify what owns the existing postflight for an informative backup name
             if grep -qi "munkireport" "$POSTFLIGHT" 2>/dev/null; then
@@ -1467,6 +1345,10 @@ if [ -d "$MUNKI_DIR" ]; then
     # scripts are emitted here rather than copied from the app bundle so the
     # package can always recreate the hook -- a receipt says nothing about a
     # script-authored file, and the hook has been lost to other packages' cleanups.
+    # A runner that is already there does the same job, so it stays as it is.
+    if is_runner "$POSTFLIGHT"; then
+        log_message "Keeping the existing postflight, which runs postflight.d/ itself"
+    else
     log_message "Installing postflight wrapper..."
     cat > "$POSTFLIGHT" << 'WRAPPER_EOF'
 #!/bin/bash
@@ -1543,6 +1425,7 @@ exit 0
 WRAPPER_EOF
     chmod 755 "$POSTFLIGHT"
     chown root:wheel "$POSTFLIGHT"
+    fi
 
     # Write the ReportMate postflight.d script: collect and transmit the installs
     # module after every Munki run. This is the only scheduled path for installs.
@@ -1556,7 +1439,6 @@ WRAPPER_EOF
 # that just finished. Invoked by the postflight wrapper with Munki's runtype.
 
 RUNNER="/Applications/Utilities/Managed Reports Runner.app/Contents/MacOS/managedreportsrunner"
-[ -x "$RUNNER" ] || RUNNER="/usr/local/reportmate/managedreportsrunner"
 LOG_DIR="/Library/Managed Reports/logs"
 LOG="${LOG_DIR}/reportmate-postflight.log"
 mkdir -p "$LOG_DIR" 2>/dev/null
@@ -1611,23 +1493,33 @@ plist_set_if_missing ExtensionEnabled -bool true
 plist_set_if_missing ValidateSSL -bool true
 plist_set_if_missing Timeout -integer 300
 plist_set_if_missing EnabledModules -array installs applications system management identity hardware peripherals security network inventory
-
-# Run initial collection immediately so the device appears in ReportMate right away.
-# The client writes its own log; nothing here needs capturing.
-log_message "Running initial inventory and system collection..."
-nohup /usr/local/reportmate/managedreportsrunner --run-modules inventory,system \
-    >/dev/null 2>&1 &
-disown
-
-log_message "ReportMate postinstall complete."
 POSTINSTALL_SCRIPT
 
         # If --api-url was given at build time, append it as a non-destructive
         # defaults write so it only lands on a fresh install (no plist yet).
+        # It goes in before the initial run below, which reads it.
         if [ -n "$API_URL" ]; then
             printf 'plist_set_if_missing ApiUrl -string "%s"\n' "${API_URL}" >> "$SCRIPTS_DIR/postinstall"
         fi
-        echo 'exit 0' >> "$SCRIPTS_DIR/postinstall"
+
+        cat >> "$SCRIPTS_DIR/postinstall" << 'POSTINSTALL_RUN'
+
+# Initial run, backgrounded so the installer does not wait on it. A hello
+# check-in first, so the device appears in ReportMate within seconds; then one
+# forced collection of every enabled module, so a Mac shelved straight after
+# enrolment still has identity and logged-in user data as of install.
+# Quick storage keeps that run short; the daily deep task does the full walk.
+# The client writes its own log; nothing here needs capturing.
+log_message "Running initial check-in, then a full collection..."
+nohup /bin/sh -c '
+    "$1" --hello
+    exec "$1" --force --storage-mode quick
+' sh "$RUNNER" >/dev/null 2>&1 &
+disown
+
+log_message "ReportMate postinstall complete."
+exit 0
+POSTINSTALL_RUN
 
         chmod +x "$SCRIPTS_DIR/postinstall"
         
@@ -1635,25 +1527,12 @@ POSTINSTALL_SCRIPT
         cat > "$SCRIPTS_DIR/preinstall" << 'PREINSTALL_SCRIPT'
 #!/bin/zsh
 # ReportMate Preinstall
-LD_ROOT="/Library/LaunchDaemons"
 
 log_message() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"; }
 log_message "Starting ReportMate preinstall..."
 
-# Legacy daemon
-[ -e "${LD_ROOT}/com.github.reportmate.plist" ] && {
-    /bin/launchctl bootout system "${LD_ROOT}/com.github.reportmate.plist" 2>/dev/null
-    rm -f "${LD_ROOT}/com.github.reportmate.plist"
-}
-
-# Current daemons
-for daemon in com.github.reportmate.boot com.github.reportmate.hourly com.github.reportmate.fourhourly com.github.reportmate.daily com.github.reportmate.allmodules com.github.reportmate.appusage; do
-    daemon_path="${LD_ROOT}/${daemon}.plist"
-    [ -e "${daemon_path}" ] && {
-        /bin/launchctl bootout system "${daemon_path}" 2>/dev/null
-        rm -f "${daemon_path}"
-    }
-done
+# Job teardown and registration happen together in postinstall. An upgrade
+# that fails before postinstall leaves the previous registrations in place.
 
 pkill -f "managedreportsrunner" 2>/dev/null || true
 pkill -f "reportmate-appusage" 2>/dev/null || true

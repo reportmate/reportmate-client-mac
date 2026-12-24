@@ -22,6 +22,8 @@ ReportMate implements a **postflight.d directory pattern** (similar to `prefligh
     └── reportmate.sh                  # ReportMate installs module
 ```
 ]
+If the existing postflight already runs everything in `postflight.d/`, as the ones from Zentral and Sal do, the installer leaves it in place and only adds `reportmate.sh`.
+
 ## How It Works
 
 ### 1. Installation Process
@@ -219,7 +221,7 @@ sudo /usr/local/munki/postflight.d/00-original.sh auto
 ls -la /usr/local/munki/postflight.d/reportmate.sh
 
 # Check if ReportMate binary exists
-ls -la /usr/local/reportmate/managedreportsrunner
+ls -la "/Applications/Utilities/Managed Reports Runner.app/Contents/MacOS/managedreportsrunner"
 ```
 
 **Fix:**
