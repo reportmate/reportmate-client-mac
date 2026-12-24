@@ -38,7 +38,8 @@ The postinstall:
 - installs osquery 5.21.0 from the upstream GitHub release when the Mac has no
   osquery
 - registers the LaunchDaemons inside the app bundle with `SMAppService`
-- adds the Munki postflight hook when `/usr/local/munki` exists
+- adds the Munki postflight hook when `/usr/local/munki` exists; a postflight that
+  already runs `postflight.d/` itself is left in place
 - writes preference defaults for keys that are not already set
 - starts a `--hello` check-in followed by one full collection
 

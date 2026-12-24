@@ -78,3 +78,6 @@ jobs:
 
       - name: Test
         run: swift test
+
+      - name: Test the installer's Munki hook
+        run: Tests/InstallerTests/munki-postflight.sh

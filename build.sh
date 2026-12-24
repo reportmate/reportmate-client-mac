@@ -1297,8 +1297,28 @@ if [ -d "$MUNKI_DIR" ]; then
         fi
     done
 
-    # Backup existing postflight if it exists and isn't our wrapper
-    if [ -f "$POSTFLIGHT" ]; then
+    is_ours() { grep -q "Deployed by: ReportMate macOS Client" "$1" 2>/dev/null; }
+
+    # Some tools (Zentral, Sal) put a runner in the postflight slot that executes
+    # everything in postflight.d/ itself.
+    is_runner() { [ -f "$1" ] && ! is_ours "$1" && grep -q "postflight\.d" "$1" 2>/dev/null; }
+
+    # Earlier versions moved such a runner into postflight.d/, where it runs
+    # itself without end. Put it back, or set it aside if the slot is taken.
+    for name in munkireport.sh sal.sh original.sh 00-original.sh; do
+        moved="${POSTFLIGHT_D}/${name}"
+        is_runner "$moved" || continue
+        if [ ! -f "$POSTFLIGHT" ] || is_ours "$POSTFLIGHT"; then
+            log_message "Moving the postflight runner back from postflight.d/${name}"
+            mv -f "$moved" "$POSTFLIGHT"
+        else
+            log_message "Setting aside the extra postflight runner postflight.d/${name}"
+            mv -f "$moved" "${MUNKI_DIR}/postflight-${name}.disabled"
+        fi
+    done
+
+    # Backup existing postflight if it exists and isn't our wrapper or a runner
+    if [ -f "$POSTFLIGHT" ] && ! is_runner "$POSTFLIGHT"; then
         if ! grep -q "Deployed by: ReportMate macOS Client" "$POSTFLIGHT" 2>/dev/null; then
             # Identify what owns the existing postflight for an informative backup name
             if grep -qi "munkireport" "$POSTFLIGHT" 2>/dev/null; then
@@ -1325,6 +1345,10 @@ if [ -d "$MUNKI_DIR" ]; then
     # scripts are emitted here rather than copied from the app bundle so the
     # package can always recreate the hook -- a receipt says nothing about a
     # script-authored file, and the hook has been lost to other packages' cleanups.
+    # A runner that is already there does the same job, so it stays as it is.
+    if is_runner "$POSTFLIGHT"; then
+        log_message "Keeping the existing postflight, which runs postflight.d/ itself"
+    else
     log_message "Installing postflight wrapper..."
     cat > "$POSTFLIGHT" << 'WRAPPER_EOF'
 #!/bin/bash
@@ -1401,6 +1425,7 @@ exit 0
 WRAPPER_EOF
     chmod 755 "$POSTFLIGHT"
     chown root:wheel "$POSTFLIGHT"
+    fi
 
     # Write the ReportMate postflight.d script: collect and transmit the installs
     # module after every Munki run. This is the only scheduled path for installs.

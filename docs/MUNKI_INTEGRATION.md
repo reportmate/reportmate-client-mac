@@ -22,6 +22,8 @@ ReportMate implements a **postflight.d directory pattern** (similar to `prefligh
     └── reportmate.sh                  # ReportMate installs module
 ```
 ]
+If the existing postflight already runs everything in `postflight.d/`, as the ones from Zentral and Sal do, the installer leaves it in place and only adds `reportmate.sh`.
+
 ## How It Works
 
 ### 1. Installation Process
