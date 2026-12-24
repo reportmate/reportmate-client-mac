@@ -91,9 +91,12 @@ public class OSQueryService {
 
         let osqueryPath = self.osqueryPath
         let shellArgs = self.shellArgs
+        let scope = ModuleProcessScope.current
         let available = await Task.detached(priority: .userInitiated) { @Sendable () -> Bool in
-            OSQueryService.probeVersion(osqueryPath: osqueryPath, shellArgs: shellArgs)
+            OSQueryService.probeVersion(osqueryPath: osqueryPath, shellArgs: shellArgs, scope: scope)
         }.value
+        // A probe cut short by a module's budget says nothing about osquery.
+        if scope?.isCancelled == true { return false }
 
         if !available {
             Self.warnOnce("osquery at \(osqueryPath) did not answer --version; using bash collection only")
@@ -103,7 +106,7 @@ public class OSQueryService {
     }
 
     /// Runs `--version` and waits at most `availabilityProbeTimeout`, killing the process if it hangs.
-    private static func probeVersion(osqueryPath: String, shellArgs: [String]) -> Bool {
+    private static func probeVersion(osqueryPath: String, shellArgs: [String], scope: ModuleProcessScope?) -> Bool {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: osqueryPath)
         task.arguments = shellArgs + ["--version"]
@@ -113,7 +116,7 @@ public class OSQueryService {
         let exited = DispatchSemaphore(value: 0)
         task.terminationHandler = { _ in exited.signal() }
         do {
-            try task.run()
+            try ModuleProcessScope.launch(task, in: scope)
         } catch {
             return false
         }
@@ -435,6 +438,7 @@ public class OSQueryService {
     /// thread pool; on timeout, the parent will terminate the Process and the
     /// pipe will EOF, unblocking the read here.
     private static func runSimpleQuery(_ query: String, osqueryPath: String, shellArgs: [String], processBox: ProcessBox) async throws -> [[String: Any]] {
+        let scope = ModuleProcessScope.current
         let box = try await Task.detached(priority: .userInitiated) { () throws -> QueryRows in
             let task = Process()
             task.executableURL = URL(fileURLWithPath: osqueryPath)
@@ -446,7 +450,7 @@ public class OSQueryService {
             task.standardError = errorPipe
 
             do {
-                try task.run()
+                try ModuleProcessScope.launch(task, in: scope)
             } catch {
                 throw OSQueryError.processLaunchFailed(error)
             }
@@ -500,6 +504,7 @@ public class OSQueryService {
     /// `extensionRegistrationDelay`, giving the macadmins extension time to register its
     /// tables. On timeout osquery itself is killed, which closes the pipes read here.
     private static func runExtensionQuery(_ query: String, osqueryPath: String, shellArgs: [String], extensionPath: String, processBox: ProcessBox) async throws -> [[String: Any]] {
+        let scope = ModuleProcessScope.current
         let box = try await Task.detached(priority: .userInitiated) { () throws -> QueryRows in
             let task = Process()
             task.executableURL = URL(fileURLWithPath: osqueryPath)
@@ -517,7 +522,7 @@ public class OSQueryService {
             _ = fcntl(inputPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
 
             do {
-                try task.run()
+                try ModuleProcessScope.launch(task, in: scope)
             } catch {
                 throw OSQueryError.processLaunchFailed(error)
             }
@@ -637,7 +642,7 @@ public class OSQueryService {
             task.standardError = Pipe()
             
             do {
-                try task.run()
+                try ModuleProcessScope.launch(task)
                 
                 let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
                 task.waitUntilExit()

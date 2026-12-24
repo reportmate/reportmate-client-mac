@@ -67,7 +67,7 @@ final class ConfigurationPrecedenceTests: XCTestCase {
         )
         XCTAssertNil(config.apiUrl)
         XCTAssertEqual(config.timeout, 300)
-        XCTAssertTrue(config.validateSSL)
+        XCTAssertNil(config.moduleTimeoutSeconds)
     }
 
     func testEveryMergedKeyCanComeFromAProfile() {
@@ -75,7 +75,7 @@ final class ConfigurationPrecedenceTests: XCTestCase {
             "ApiUrl": "https://p.example", "DeviceId": "D", "Passphrase": "P", "ApiKey": "K",
             "CollectionInterval": 60, "LogLevel": "debug", "EnabledModules": ["system"],
             "OsqueryPath": "/opt/osqueryi", "OsqueryExtensionPath": "/opt/ext",
-            "ExtensionEnabled": false, "UseAltSystemInfo": false, "ValidateSSL": false,
+            "ExtensionEnabled": false, 
             "Timeout": 42, "CompressPayload": false, "MaxRetryAttempts": 7,
             "QueryTimeoutSeconds": 11, "ExtensionQueryTimeoutSeconds": 12.5,
             "ModuleTimeoutSeconds": 13, "StorageMode": "deep",
@@ -96,8 +96,6 @@ final class ConfigurationPrecedenceTests: XCTestCase {
         XCTAssertEqual(config.osqueryPath, "/opt/osqueryi")
         XCTAssertEqual(config.osqueryExtensionPath, "/opt/ext")
         XCTAssertFalse(config.extensionEnabled)
-        XCTAssertFalse(config.useAltSystemInfo)
-        XCTAssertFalse(config.validateSSL)
         XCTAssertEqual(config.timeout, 42)
         XCTAssertFalse(config.compressPayload)
         XCTAssertEqual(config.maxRetryAttempts, 7)
@@ -115,5 +113,16 @@ final class ConfigurationPrecedenceTests: XCTestCase {
         XCTAssertEqual(policy?.count, 1)
         XCTAssertEqual(policy?["Timeout"] as? Int, 99)
         XCTAssertNil(ConfigurationManager.policyValues(isForced: { _ in false }, read: { _ in 1 }))
+    }
+
+    func testRemovedPreferencesStillLoad() {
+        let config = ConfigurationManager.resolve(
+            userPlist: nil,
+            environment: [:],
+            systemPlist: ["ValidateSSL": false, "UseAltSystemInfo": true, "LogLevel": "debug"],
+            policy: nil,
+            overrides: [:]
+        )
+        XCTAssertEqual(config.logLevel, "debug")
     }
 }

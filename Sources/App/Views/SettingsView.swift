@@ -196,10 +196,6 @@ struct SettingsView: View {
                 }
 
                 passphraseRow
-
-                settingRow("ValidateSSL") {
-                    Toggle("Validate SSL Certificates", isOn: $viewModel.validateSSL)
-                }
             }
             .padding(.vertical, 8)
         } label: {
@@ -380,10 +376,6 @@ struct SettingsView: View {
                 settingRow("ExtensionEnabled") {
                     Toggle("Extension Enabled", isOn: $viewModel.extensionEnabled)
                 }
-
-                settingRow("UseAltSystemInfo") {
-                    Toggle("Use Alt System Info", isOn: $viewModel.useAltSystemInfo)
-                }
             }
             .padding(.vertical, 8)
         } label: {
@@ -407,6 +399,7 @@ struct SettingsView: View {
                         moduleCard(module: module, managed: managed)
                     }
                 }
+
             }
             .padding(.vertical, 8)
         } label: {

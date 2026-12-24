@@ -74,8 +74,8 @@ public class ConfigurationManager {
     public static let settingKeys = [
         "ApiUrl", "DeviceId", "Passphrase", "ApiKey",
         "CollectionInterval", "LogLevel", "EnabledModules",
-        "OsqueryPath", "OsqueryExtensionPath", "ExtensionEnabled", "UseAltSystemInfo",
-        "ValidateSSL", "Timeout", "CompressPayload", "MaxRetryAttempts",
+        "OsqueryPath", "OsqueryExtensionPath", "ExtensionEnabled",
+        "Timeout", "CompressPayload", "MaxRetryAttempts",
         "QueryTimeoutSeconds", "ExtensionQueryTimeoutSeconds", "ModuleTimeoutSeconds",
         "StorageMode",
     ]
@@ -237,11 +237,6 @@ public struct ReportMateConfiguration {
     /// This provides: mdm, macos_profiles, alt_system_info, and other macOS tables
     public var extensionEnabled: Bool = true
     
-    /// Use alt_system_info table instead of system_info (macOS 15+ compatibility)
-    /// When true, queries will prefer alt_system_info to avoid network permission prompts
-    public var useAltSystemInfo: Bool = true
-    
-    public var validateSSL: Bool = true
     public var timeout: Int = 300 // 5 minutes
 
     /// Gzip the check-in body before sending. Set CompressPayload to false in
@@ -264,10 +259,22 @@ public struct ReportMateConfiguration {
     /// sofa_unpatched_cves fetching the SOFA feed) are the usual offenders.
     public var extensionQueryTimeoutSeconds: Double = 60
 
-    /// Per-module wall-clock timeout. Defensive layer in case the sum of a
-    /// module's queries exceeds a useful budget; the module returns whatever
-    /// partial data it has and the runner moves on to the next module.
-    public var moduleTimeoutSeconds: Double = 120
+    /// Wall-clock budget for one module, from ModuleTimeoutSeconds. Unset means
+    /// each module's own default; see `moduleBudget(for:)`.
+    public var moduleTimeoutSeconds: Double?
+
+    /// How long a module may run before it is stopped and left out. A set
+    /// ModuleTimeoutSeconds applies to every module. The defaults are far above
+    /// a healthy run, and higher still where a full disk walk, a large
+    /// application list or many slow commands are normal.
+    public func moduleBudget(for module: String) -> Double {
+        if let configured = moduleTimeoutSeconds, configured > 0 { return configured }
+        switch module.lowercased() {
+        case "hardware": return 3600
+        case "applications", "security", "system": return 1800
+        default: return 900
+        }
+    }
 
     /// Controls whether deep storage directory analysis runs on each collection cycle
     public var storageMode: StorageMode = .auto
@@ -284,8 +291,6 @@ public struct ReportMateConfiguration {
         if let osqueryPath = other["OsqueryPath"] as? String { self.osqueryPath = osqueryPath }
         if let extensionPath = other["OsqueryExtensionPath"] as? String { self.osqueryExtensionPath = extensionPath }
         if let extensionEnabled = other["ExtensionEnabled"] as? Bool { self.extensionEnabled = extensionEnabled }
-        if let useAltSystemInfo = other["UseAltSystemInfo"] as? Bool { self.useAltSystemInfo = useAltSystemInfo }
-        if let validateSSL = other["ValidateSSL"] as? Bool { self.validateSSL = validateSSL }
         if let timeout = other["Timeout"] as? Int { self.timeout = timeout }
         if let compressPayload = other["CompressPayload"] as? Bool { self.compressPayload = compressPayload }
         if let maxRetryAttempts = other["MaxRetryAttempts"] as? Int { self.maxRetryAttempts = maxRetryAttempts }

@@ -1490,7 +1490,6 @@ plist_set_if_missing LogLevel -string info
 plist_set_if_missing OsqueryPath -string /usr/local/bin/osqueryi
 plist_set_if_missing OsqueryExtensionPath -string /usr/local/reportmate/macadmins_extension.ext
 plist_set_if_missing ExtensionEnabled -bool true
-plist_set_if_missing ValidateSSL -bool true
 plist_set_if_missing Timeout -integer 300
 plist_set_if_missing EnabledModules -array installs applications system management identity hardware peripherals security network inventory
 POSTINSTALL_SCRIPT

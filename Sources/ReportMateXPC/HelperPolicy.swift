@@ -19,9 +19,9 @@ public enum HelperPolicy {
     /// Preference keys the GUI's Prefs tab edits. The helper writes nothing else;
     /// in particular it never writes the client passphrase.
     public static let writableKeys: Set<String> = [
-        "ApiUrl", "DeviceId", "ValidateSSL", "CollectionInterval",
+        "ApiUrl", "DeviceId", "CollectionInterval",
         "LogLevel", "StorageMode", "Timeout", "OsqueryPath", "OsqueryExtensionPath",
-        "ExtensionEnabled", "UseAltSystemInfo", "EnabledModules",
+        "ExtensionEnabled", "EnabledModules",
     ]
 
     public static func canWrite(key: String, domain: String) -> Bool {

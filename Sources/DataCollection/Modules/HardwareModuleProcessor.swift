@@ -2537,7 +2537,8 @@ private func collectBatteryInfo() async throws -> [String: Any] {
         
         // Wait with timeout
         let deadline = Date().addingTimeInterval(Double(timeoutSeconds))
-        while !sizeTask.isCancelled && Date() < deadline {
+        // A cancelled sleep returns at once, so stop rather than spin.
+        while !Task.isCancelled && Date() < deadline {
             // Check if task completed
             if let _ = try? await Task.sleep(nanoseconds: 500_000_000) {  // Check every 500ms
                 // Try to get the result with a very short timeout

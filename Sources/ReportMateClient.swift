@@ -307,7 +307,9 @@ public struct ReportMateClient: AsyncParsableCommand {
         
         do {
             let startTime = Date()
-            let data = try await processor.collectData()
+            let data = try await ModuleRunner.run(moduleId: module, budget: config.moduleBudget(for: module)) {
+                try await processor.collectData()
+            }
             let duration = Date().timeIntervalSince(startTime)
             
             logger.info("Module \(module) completed in \(String(format: "%.2f", duration))s")
@@ -325,6 +327,11 @@ public struct ReportMateClient: AsyncParsableCommand {
                 return (module, [:])
             }
             
+        } catch let error as ModuleTimeoutError {
+            let message = "Module \(module) skipped: it exceeded its \(Int(error.seconds.rounded()))s budget (ModuleTimeoutSeconds) and its processes were ended"
+            logger.warning("\(message)")
+            print("[\(timestamp)] WARN  \(message)")
+            return nil
         } catch {
             logger.error("Module \(module) failed: \(error.localizedDescription)")
             ConsoleFormatter.writeError("Module \(module) failed: \(error.localizedDescription)")
@@ -374,15 +381,7 @@ public struct ReportMateClient: AsyncParsableCommand {
             modulesToRun = config.enabledModules
             print("[\(timestamp)] INFO  === FULL DATA COLLECTION ===")
         }
-        
-        print("[\(timestamp)] INFO      Collecting data for modules: \(modulesToRun.joined(separator: ", "))")
-        logger.info("Starting data collection for \(modulesToRun.count) modules")
-        
-        // Show header in verbose mode
-        if ConsoleFormatter.isVerbose {
-            ConsoleFormatter.writeSection("Data Collection", subtitle: "Collecting \(modulesToRun.count) modules")
-        }
-        
+
         var collectedData: [String: Any] = [:]
         
         // Always run inventory first to get device identity if we are doing a full run or if it's requested
@@ -478,7 +477,8 @@ public struct ReportMateClient: AsyncParsableCommand {
         
         // Generate event message: "Hardware, System, Network data reported"
         // Capitalize module names and join with comma
-        let nonInstallsModules = modulesToRun.filter { $0 != "installs" }
+        // A module that was skipped or failed reported nothing.
+        let nonInstallsModules = modulesToRun.filter { $0 != "installs" && collectedData[$0] != nil }
         let moduleList = nonInstallsModules.map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: ", ")
         let eventMessage = moduleList.isEmpty ? "Data collection complete" : "\(moduleList) data reported"
         
@@ -590,7 +590,10 @@ public struct ReportMateClient: AsyncParsableCommand {
                 case .success(let response):
                     print("[\(completionTimestamp)] INFO  Transmission successful: \(response.message ?? "No message")")
                     logger.info("Transmission successful. Records processed: \(response.recordsProcessed)")
-                    usageService.confirmTransmission()
+                    // Usage sessions are retired only if they were in what was sent.
+                    if collectedData["applications"] != nil {
+                        usageService.confirmTransmission()
+                    }
                 case .failure(let error):
                     print("[\(completionTimestamp)] ERROR Transmission failed: \(error.localizedDescription)")
                     logger.error("Transmission failed: \(error)")
