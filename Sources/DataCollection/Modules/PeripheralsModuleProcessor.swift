@@ -1,5 +1,6 @@
 import Compression
 import Foundation
+import Logging
 
 /// Peripherals module processor - Comprehensive peripheral device collection
 /// Based on MunkiReport patterns for peripheral device collection
@@ -194,7 +195,7 @@ public class PeripheralsModuleProcessor: BaseModuleProcessor, @unchecked Sendabl
     // MARK: - USB Devices (osquery: usb_devices)
     
     private func collectUSBDevices() async throws -> [[String: Any]] {
-        let osqueryScript = """
+        let query = """
             SELECT 
                 usb_address,
                 usb_port,
@@ -208,64 +209,24 @@ public class PeripheralsModuleProcessor: BaseModuleProcessor, @unchecked Sendabl
                 class
             FROM usb_devices;
             """
-        
-        // Enhanced bash fallback using system_profiler with more fields
-        let bashScript = """
-            echo "["
-            first=true
-            
-            system_profiler SPUSBDataType 2>/dev/null | awk '
-            BEGIN { name=""; vendor=""; vendor_id=""; product_id=""; serial=""; speed=""; location=""; conn_type=""; power=""; version=""; first=1 }
-            /^[[:space:]]+[A-Za-z].*:$/ {
-                if (name != "" && name !~ /USB/ && name !~ /Bus/ && name !~ /Host/) {
-                    if (!first) printf ","
-                    gsub(/"/, "\\\\\\"", name)
-                    gsub(/"/, "\\\\\\"", vendor)
-                    gsub(/"/, "\\\\\\"", serial)
-                    gsub(/"/, "\\\\\\"", speed)
-                    gsub(/"/, "\\\\\\"", power)
-                    printf "{\\"name\\": \\"%s\\", \\"vendor\\": \\"%s\\", \\"vendorId\\": \\"%s\\", \\"productId\\": \\"%s\\", \\"serial\\": \\"%s\\", \\"speed\\": \\"%s\\", \\"locationId\\": \\"%s\\", \\"connectionType\\": \\"%s\\", \\"powerAllocated\\": \\"%s\\", \\"version\\": \\"%s\\"}", name, vendor, vendor_id, product_id, serial, speed, location, conn_type, power, version
-                    first = 0
-                }
-                gsub(/^[[:space:]]+/, "")
-                gsub(/:$/, "")
-                name = $0
-                vendor = ""; vendor_id = ""; product_id = ""; serial = ""; speed = ""; location = ""; conn_type = ""; power = ""; version = ""
+
+        let osquery = OSQueryService(configuration: configuration)
+        // Every row as it comes: executeWithFallback hands back a lone row
+        // unwrapped, which would drop a Mac's only USB device.
+        let found = await USBDeviceSource.collect(
+            osquery: {
+                guard await osquery.isAvailable() else { return [] }
+                return try await osquery.executeQuery(query)
+            },
+            systemProfiler: {
+                try await BashService.execute(USBDeviceSource.systemProfilerCommand, timeout: 120)
             }
-            /Manufacturer:/ { gsub(/.*Manufacturer:[[:space:]]*/, ""); vendor = $0 }
-            /Vendor ID:/ { gsub(/.*Vendor ID:[[:space:]]*/, ""); vendor_id = $0 }
-            /Product ID:/ { gsub(/.*Product ID:[[:space:]]*/, ""); product_id = $0 }
-            /Serial Number:/ { gsub(/.*Serial Number:[[:space:]]*/, ""); serial = $0 }
-            /Speed:/ { gsub(/.*Speed:[[:space:]]*/, ""); speed = $0 }
-            /Link Speed:/ { gsub(/.*Link Speed:[[:space:]]*/, ""); speed = $0 }
-            /Location ID:/ { gsub(/.*Location ID:[[:space:]]*/, ""); location = $0 }
-            /Connection Type:/ { gsub(/.*Connection Type:[[:space:]]*/, ""); conn_type = $0 }
-            /Power Allocated:/ { gsub(/.*Power Allocated:[[:space:]]*/, ""); power = $0 }
-            /USB Product Version:/ { gsub(/.*USB Product Version:[[:space:]]*/, ""); version = $0 }
-            END {
-                if (name != "" && name !~ /USB/ && name !~ /Bus/ && name !~ /Host/) {
-                    if (!first) printf ","
-                    gsub(/"/, "\\\\\\"", name)
-                    gsub(/"/, "\\\\\\"", vendor)
-                    gsub(/"/, "\\\\\\"", serial)
-                    gsub(/"/, "\\\\\\"", speed)
-                    gsub(/"/, "\\\\\\"", power)
-                    printf "{\\"name\\": \\"%s\\", \\"vendor\\": \\"%s\\", \\"vendorId\\": \\"%s\\", \\"productId\\": \\"%s\\", \\"serial\\": \\"%s\\", \\"speed\\": \\"%s\\", \\"locationId\\": \\"%s\\", \\"connectionType\\": \\"%s\\", \\"powerAllocated\\": \\"%s\\", \\"version\\": \\"%s\\"}", name, vendor, vendor_id, product_id, serial, speed, location, conn_type, power, version
-                }
-            }
-            '
-            
-            echo "]"
-            """
-        
-        let result = try await executeWithFallback(osquery: osqueryScript, bash: bashScript)
-        
-        var devices: [[String: Any]] = []
-        if let items = result["items"] as? [[String: Any]] {
-            devices = items
-        }
-        
-        return devices.map { device in
+        )
+        let summary = "usbDevices: \(found.devices.count) from \(found.source)"
+        Logger(label: "reportmate.peripherals").info("\(summary)")
+        ConsoleFormatter.writeInfo(summary)
+
+        return found.devices.map { device in
             let name = device["name"] as? String ?? device["model"] as? String ?? "Unknown USB Device"
             let deviceType = determineUSBDeviceType(name: name, deviceClass: device["class"] as? String ?? "")
             
@@ -1082,46 +1043,14 @@ public class PeripheralsModuleProcessor: BaseModuleProcessor, @unchecked Sendabl
     // MARK: - Scanners
     
     private func collectScanners() async throws -> [[String: Any]] {
-        let bashScript = """
-            echo "["
-            first=true
-            
-            # Look for scanners in USB devices
-            system_profiler SPUSBDataType 2>/dev/null | awk '
-            BEGIN { in_device=0; name=""; manufacturer="" }
-            /^[[:space:]]+[A-Za-z].*:$/ {
-                if (in_device && name != "" && (tolower(name) ~ /scan|mfp|multifunction/)) {
-                    if (first != 1) printf ","
-                    printf "{\\"name\\": \\"%s\\", \\"manufacturer\\": \\"%s\\", \\"connectionType\\": \\"USB\\"}", name, manufacturer
-                    first = 0
-                }
-                gsub(/^[[:space:]]+/, "")
-                gsub(/:$/, "")
-                name = $0
-                manufacturer = ""
-                in_device = 1
+        // Scanners on USB, picked out of system_profiler's device list by name
+        let json = (try? await BashService.execute(USBDeviceSource.systemProfilerCommand, timeout: 120)) ?? ""
+        let scanners: [[String: Any]] = USBDeviceSource.parse(systemProfilerJSON: json)
+            .filter { device in
+                let name = (device["name"] as? String ?? "").lowercased()
+                return ["scan", "mfp", "multifunction"].contains { name.contains($0) }
             }
-            /Manufacturer:/ {
-                gsub(/.*Manufacturer:[[:space:]]*/, "")
-                manufacturer = $0
-            }
-            END {
-                if (in_device && name != "" && (tolower(name) ~ /scan|mfp|multifunction/)) {
-                    if (first != 1) printf ","
-                    printf "{\\"name\\": \\"%s\\", \\"manufacturer\\": \\"%s\\", \\"connectionType\\": \\"USB\\"}", name, manufacturer
-                }
-            }
-            '
-            
-            echo "]"
-            """
-        
-        let result = try await executeWithFallback(osquery: nil, bash: bashScript)
-        
-        var scanners: [[String: Any]] = []
-        if let items = result["items"] as? [[String: Any]] {
-            scanners = items
-        }
+            .map { ["name": $0["name"] ?? "", "manufacturer": $0["vendor"] ?? "", "connectionType": "USB"] }
         
         return scanners.map { scanner in
             return [

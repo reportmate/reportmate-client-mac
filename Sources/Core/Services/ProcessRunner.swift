@@ -165,7 +165,7 @@ public enum ProcessRunner {
             }
 
             do {
-                try task.run()
+                try ModuleProcessScope.launch(task)
                 box.attach(task)
             } catch {
                 outputPipe.fileHandleForReading.readabilityHandler = nil

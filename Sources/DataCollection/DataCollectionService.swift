@@ -28,11 +28,11 @@ public class DataCollectionService {
     /// Collect data from all enabled modules
     public func collectAllModules() async throws -> [String: Any] {
         var moduleResults: [String: ModuleData] = [:]
-        let timeout = configuration.moduleTimeoutSeconds
 
         // Execute data collection concurrently across all enabled modules
         await withTaskGroup(of: (String, ModuleData?).self) { group in
             for moduleId in configuration.enabledModules {
+                let timeout = configuration.moduleBudget(for: moduleId)
                 guard let processor = moduleProcessors[moduleId] else {
                     print("Warning: No processor found for module '\(moduleId)'")
                     continue
@@ -65,9 +65,8 @@ public class DataCollectionService {
     /// Collect data from specific modules
     public func collectSpecificModules(_ moduleIds: [String]) async throws -> [String: Any] {
         var moduleResults: [String: ModuleData] = [:]
-        let timeout = configuration.moduleTimeoutSeconds
 
-        for moduleId in moduleIds {
+        for moduleId in ModuleSelection.plan(requested: moduleIds, enabled: configuration.enabledModules).run {
             guard let processor = moduleProcessors[moduleId] else {
                 print("Warning: Module '\(moduleId)' not found, skipping...")
                 continue
@@ -76,7 +75,7 @@ public class DataCollectionService {
             if let moduleData = await Self.collectModuleWithTimeout(
                 moduleId: moduleId,
                 processor: processor,
-                timeoutSeconds: timeout
+                timeoutSeconds: configuration.moduleBudget(for: moduleId)
             ) {
                 moduleResults[moduleId] = moduleData
             }
@@ -98,15 +97,12 @@ public class DataCollectionService {
         return await Self.collectModuleWithTimeout(
             moduleId: moduleId,
             processor: processor,
-            timeoutSeconds: configuration.moduleTimeoutSeconds
+            timeoutSeconds: configuration.moduleBudget(for: moduleId)
         )
     }
 
-    /// Race a module's collectData() against a wall-clock budget. Defensive
-    /// layer on top of the per-query timeout in OSQueryService: even if the
-    /// individual queries respect their bounds, the sum of bash fallbacks,
-    /// I/O, and processing must still fit in a useful window. On timeout,
-    /// the module is skipped — every other module still transmits.
+    /// Collect one module under its budget. A module that runs over is skipped;
+    /// every other module still transmits.
     private static func collectModuleWithTimeout(
         moduleId: String,
         processor: ModuleProcessor,
@@ -114,17 +110,8 @@ public class DataCollectionService {
     ) async -> ModuleData? {
         let start = Date()
         do {
-            let result: ModuleData? = try await withThrowingTaskGroup(of: ModuleData?.self) { group in
-                group.addTask { @Sendable [processor] in
-                    return try await processor.collectData()
-                }
-                group.addTask {
-                    try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                    throw ModuleTimeoutError.timedOut(moduleId, timeoutSeconds)
-                }
-                defer { group.cancelAll() }
-                let first = try await group.next()
-                return first ?? nil
+            let result = try await ModuleRunner.run(moduleId: moduleId, budget: timeoutSeconds) {
+                try await processor.collectData()
             }
             let elapsed = Date().timeIntervalSince(start)
             ConsoleFormatter.writeInfo("module \(moduleId) status=ok elapsed=\(String(format: "%.1fs", elapsed))")
@@ -323,16 +310,6 @@ public class DataCollectionService {
 }
 
 // MARK: - Error Types
-
-enum ModuleTimeoutError: Error {
-    case timedOut(String, Double)
-
-    var seconds: Double {
-        switch self {
-        case .timedOut(_, let seconds): return seconds
-        }
-    }
-}
 
 public enum DataCollectionError: Error, LocalizedError {
     case moduleNotFound(String)

@@ -24,7 +24,6 @@ import Foundation
 struct SettingsSnapshot: Equatable {
     var apiUrl = ""
     var deviceId = ""
-    var validateSSL = true
     var collectionInterval = "3600"
     var logLevel = "info"
     var storageMode = "auto"
@@ -32,7 +31,7 @@ struct SettingsSnapshot: Equatable {
     var osqueryPath = "/usr/local/bin/osqueryi"
     var osqueryExtensionPath = ""
     var extensionEnabled = true
-    var useAltSystemInfo = true
+    var networkQualityEnabled = true
     var enabledModules: Set<String> = []
 }
 
@@ -67,7 +66,6 @@ final class SettingsViewModel {
 
     var apiUrl = ""
     var deviceId = ""
-    var validateSSL = true
 
     /// Whether a passphrase is configured. Its value is never read into the
     /// window, and the window cannot change it.
@@ -98,7 +96,7 @@ final class SettingsViewModel {
     var osqueryPath = "/usr/local/bin/osqueryi"
     var osqueryExtensionPath = ""
     var extensionEnabled = true
-    var useAltSystemInfo = true
+    var networkQualityEnabled = true
 
     // MARK: - Default Enabled Modules
 
@@ -120,10 +118,10 @@ final class SettingsViewModel {
 
     /// Every key the Prefs tab edits.
     static let editableKeys = [
-        "ApiUrl", "DeviceId", "ValidateSSL",
+        "ApiUrl", "DeviceId",
         "CollectionInterval", "LogLevel", "StorageMode", "Timeout",
         "OsqueryPath", "OsqueryExtensionPath", "ExtensionEnabled",
-        "UseAltSystemInfo", "EnabledModules",
+        "NetworkQualityEnabled", "EnabledModules",
     ]
     private static let globalPrefsPath = "/Library/Preferences/com.github.reportmate.plist"
 
@@ -177,7 +175,6 @@ final class SettingsViewModel {
         var snapshot = SettingsSnapshot()
         snapshot.apiUrl               = dict["ApiUrl"]             as? String ?? ""
         snapshot.deviceId             = dict["DeviceId"]           as? String ?? ""
-        snapshot.validateSSL          = dict["ValidateSSL"]        as? Bool   ?? true
         snapshot.collectionInterval   = Self.plistString(dict["CollectionInterval"]) ?? "3600"
         snapshot.logLevel             = dict["LogLevel"]           as? String ?? "info"
         snapshot.storageMode          = dict["StorageMode"]        as? String ?? "auto"
@@ -185,7 +182,7 @@ final class SettingsViewModel {
         snapshot.osqueryPath          = dict["OsqueryPath"]        as? String ?? "/usr/local/bin/osqueryi"
         snapshot.osqueryExtensionPath = dict["OsqueryExtensionPath"] as? String ?? ""
         snapshot.extensionEnabled     = dict["ExtensionEnabled"]   as? Bool   ?? true
-        snapshot.useAltSystemInfo     = dict["UseAltSystemInfo"]   as? Bool   ?? true
+        snapshot.networkQualityEnabled = dict["NetworkQualityEnabled"] as? Bool ?? true
 
         let modules = dict["EnabledModules"] as? [String]
             ?? ["installs", "applications", "system", "management", "identity", "hardware", "peripherals", "security", "network", "inventory"]
@@ -204,7 +201,6 @@ final class SettingsViewModel {
     private func apply(_ snapshot: SettingsSnapshot) {
         apiUrl = snapshot.apiUrl
         deviceId = snapshot.deviceId
-        validateSSL = snapshot.validateSSL
         collectionInterval = snapshot.collectionInterval
         logLevel = snapshot.logLevel
         storageMode = snapshot.storageMode
@@ -212,7 +208,7 @@ final class SettingsViewModel {
         osqueryPath = snapshot.osqueryPath
         osqueryExtensionPath = snapshot.osqueryExtensionPath
         extensionEnabled = snapshot.extensionEnabled
-        useAltSystemInfo = snapshot.useAltSystemInfo
+        networkQualityEnabled = snapshot.networkQualityEnabled
         enabledModules = snapshot.enabledModules
     }
 
@@ -220,7 +216,6 @@ final class SettingsViewModel {
         SettingsSnapshot(
             apiUrl: apiUrl,
             deviceId: deviceId,
-            validateSSL: validateSSL,
             collectionInterval: collectionInterval,
             logLevel: logLevel,
             storageMode: storageMode,
@@ -228,7 +223,7 @@ final class SettingsViewModel {
             osqueryPath: osqueryPath,
             osqueryExtensionPath: osqueryExtensionPath,
             extensionEnabled: extensionEnabled,
-            useAltSystemInfo: useAltSystemInfo,
+            networkQualityEnabled: networkQualityEnabled,
             enabledModules: enabledModules
         )
     }
@@ -254,7 +249,6 @@ final class SettingsViewModel {
 
         string("ApiUrl", old.apiUrl, new.apiUrl)
         string("DeviceId", old.deviceId, new.deviceId)
-        bool("ValidateSSL", old.validateSSL, new.validateSSL)
         int("CollectionInterval", old.collectionInterval, new.collectionInterval, default: 3600)
         string("LogLevel", old.logLevel, new.logLevel)
         string("StorageMode", old.storageMode, new.storageMode)
@@ -262,7 +256,7 @@ final class SettingsViewModel {
         string("OsqueryPath", old.osqueryPath, new.osqueryPath)
         string("OsqueryExtensionPath", old.osqueryExtensionPath, new.osqueryExtensionPath)
         bool("ExtensionEnabled", old.extensionEnabled, new.extensionEnabled)
-        bool("UseAltSystemInfo", old.useAltSystemInfo, new.useAltSystemInfo)
+        bool("NetworkQualityEnabled", old.networkQualityEnabled, new.networkQualityEnabled)
         if old.enabledModules != new.enabledModules, allowed("EnabledModules") {
             writes.append(.array("EnabledModules", new.enabledModules.sorted()))
         }
@@ -313,7 +307,6 @@ final class SettingsViewModel {
         switch key {
         case "ApiUrl": snapshot.apiUrl = target.apiUrl
         case "DeviceId": snapshot.deviceId = target.deviceId
-        case "ValidateSSL": snapshot.validateSSL = target.validateSSL
         case "CollectionInterval": snapshot.collectionInterval = target.collectionInterval
         case "LogLevel": snapshot.logLevel = target.logLevel
         case "StorageMode": snapshot.storageMode = target.storageMode
@@ -321,7 +314,7 @@ final class SettingsViewModel {
         case "OsqueryPath": snapshot.osqueryPath = target.osqueryPath
         case "OsqueryExtensionPath": snapshot.osqueryExtensionPath = target.osqueryExtensionPath
         case "ExtensionEnabled": snapshot.extensionEnabled = target.extensionEnabled
-        case "UseAltSystemInfo": snapshot.useAltSystemInfo = target.useAltSystemInfo
+        case "NetworkQualityEnabled": snapshot.networkQualityEnabled = target.networkQualityEnabled
         case "EnabledModules": snapshot.enabledModules = target.enabledModules
         default: break
         }

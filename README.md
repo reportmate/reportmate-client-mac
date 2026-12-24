@@ -70,13 +70,26 @@ window shows a profile-set value as read-only:
 
 `ApiUrl`, `DeviceId`, `Passphrase`, `ApiKey`, `CollectionInterval`, `LogLevel`,
 `EnabledModules`, `OsqueryPath`, `OsqueryExtensionPath`, `ExtensionEnabled`,
-`UseAltSystemInfo`, `ValidateSSL`, `Timeout`, `CompressPayload`,
+`NetworkQualityEnabled`, `Timeout`, `CompressPayload`,
 `MaxRetryAttempts`, `QueryTimeoutSeconds`, `ExtensionQueryTimeoutSeconds`,
 `ModuleTimeoutSeconds`, `StorageMode`
 
-Three of them are stored but change nothing in a collection: `CollectionInterval`
-(the LaunchDaemons set the schedule), `LogLevel` (`-v` sets verbosity) and
-`ValidateSSL` (certificates are always validated by the system).
+Two of them are stored but change nothing in a collection: `CollectionInterval`
+(the LaunchDaemons set the schedule) and `LogLevel` (`-v` sets verbosity).
+Server certificates are always validated.
+
+`EnabledModules` limits every run, including a scheduled job or a manual command
+that names its modules; a module left out is not collected or sent. Unset means
+all modules.
+
+`NetworkQualityEnabled` (boolean, default `true`) runs the bandwidth test,
+`networkQuality`, with the network module. Set it to `false` to stop that traffic.
+
+`ModuleTimeoutSeconds` is how long one module may run. A module over its budget
+has the processes it started ended, is left out of the report and is logged; the
+other modules still report. When unset, the budget is 3600 seconds for
+`hardware`, 1800 for `applications`, `security` and `system`, and 900 for the
+rest. A value you set applies to every module, so allow for the slowest one.
 
 The environment can set `REPORTMATE_API_URL`, `REPORTMATE_DEVICE_ID`,
 `REPORTMATE_COLLECTION_INTERVAL`, `REPORTMATE_LOG_LEVEL`,

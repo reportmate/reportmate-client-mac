@@ -67,6 +67,22 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertTrue(SettingsViewModel.writes(from: snapshot, to: snapshot, managed: []).isEmpty)
     }
 
+    func testBandwidthTestSettingDefaultsOnAndIsWritten() {
+        let model = SettingsViewModel()
+        model.load(from: stored, managed: [])
+        XCTAssertTrue(model.networkQualityEnabled)
+
+        model.load(from: ["NetworkQualityEnabled": false, "ValidateSSL": false], managed: [])
+        XCTAssertFalse(model.networkQualityEnabled)
+        XCTAssertFalse(model.hasUnsavedChanges)
+
+        let old = SettingsSnapshot()
+        var new = old
+        new.networkQualityEnabled = false
+        XCTAssertEqual(SettingsViewModel.writes(from: old, to: new, managed: []),
+                       [.bool("NetworkQualityEnabled", false)])
+    }
+
     func testPassphraseIsStatusOnly() {
         let model = SettingsViewModel()
         model.load(from: stored, managed: [])
