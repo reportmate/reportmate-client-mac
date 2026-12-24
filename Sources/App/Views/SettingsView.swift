@@ -400,6 +400,10 @@ struct SettingsView: View {
                     }
                 }
 
+                settingRow("NetworkQualityEnabled") {
+                    Toggle("Run bandwidth test", isOn: $viewModel.networkQualityEnabled)
+                        .help("Measure download and upload speed when the Network module runs")
+                }
             }
             .padding(.vertical, 8)
         } label: {

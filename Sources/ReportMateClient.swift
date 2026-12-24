@@ -382,6 +382,28 @@ public struct ReportMateClient: AsyncParsableCommand {
             print("[\(timestamp)] INFO  === FULL DATA COLLECTION ===")
         }
 
+        // EnabledModules binds every run, including one that names its modules.
+        let plan = ModuleSelection.plan(requested: modulesToRun, enabled: config.enabledModules)
+        modulesToRun = plan.run
+        if !plan.skipped.isEmpty {
+            let message = "Skipping \(plan.skipped.joined(separator: ", ")): not in EnabledModules"
+            print("[\(timestamp)] INFO  \(message)")
+            logger.notice("\(message)")
+        }
+        if !hello && modulesToRun.isEmpty {
+            print("[\(timestamp)] INFO  No enabled module to collect; nothing sent")
+            logger.notice("No enabled module to collect; nothing sent")
+            return
+        }
+        
+        print("[\(timestamp)] INFO      Collecting data for modules: \(modulesToRun.joined(separator: ", "))")
+        logger.info("Starting data collection for \(modulesToRun.count) modules")
+        
+        // Show header in verbose mode
+        if ConsoleFormatter.isVerbose {
+            ConsoleFormatter.writeSection("Data Collection", subtitle: "Collecting \(modulesToRun.count) modules")
+        }
+        
         var collectedData: [String: Any] = [:]
         
         // Always run inventory first to get device identity if we are doing a full run or if it's requested
@@ -625,10 +647,17 @@ public struct ReportMateClient: AsyncParsableCommand {
             return
         }
         
+        // The cache may predate a change to EnabledModules.
+        guard let payload = ModuleSelection.filter(payload: cachedData, enabled: config.enabledModules) else {
+            print("[\(timestamp)] INFO  Cached data holds only modules not in EnabledModules; nothing sent")
+            logger.notice("Cached data holds only modules not in EnabledModules; nothing sent")
+            return
+        }
+        
         print("[\(timestamp)] INFO  Found cached data, transmitting...")
         
         do {
-            let result = try await apiClient.transmitData(cachedData)
+            let result = try await apiClient.transmitData(payload)
             switch result {
             case .success(let response):
                 print("[\(timestamp)] INFO  Transmission successful: \(response.message ?? "No message")")

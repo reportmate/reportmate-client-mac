@@ -70,13 +70,20 @@ window shows a profile-set value as read-only:
 
 `ApiUrl`, `DeviceId`, `Passphrase`, `ApiKey`, `CollectionInterval`, `LogLevel`,
 `EnabledModules`, `OsqueryPath`, `OsqueryExtensionPath`, `ExtensionEnabled`,
-`Timeout`, `CompressPayload`,
+`NetworkQualityEnabled`, `Timeout`, `CompressPayload`,
 `MaxRetryAttempts`, `QueryTimeoutSeconds`, `ExtensionQueryTimeoutSeconds`,
 `ModuleTimeoutSeconds`, `StorageMode`
 
 Two of them are stored but change nothing in a collection: `CollectionInterval`
 (the LaunchDaemons set the schedule) and `LogLevel` (`-v` sets verbosity).
 Server certificates are always validated.
+
+`EnabledModules` limits every run, including a scheduled job or a manual command
+that names its modules; a module left out is not collected or sent. Unset means
+all modules.
+
+`NetworkQualityEnabled` (boolean, default `true`) runs the bandwidth test,
+`networkQuality`, with the network module. Set it to `false` to stop that traffic.
 
 `ModuleTimeoutSeconds` is how long one module may run. A module over its budget
 has the processes it started ended, is left out of the report and is logged; the

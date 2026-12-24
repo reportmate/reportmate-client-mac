@@ -36,9 +36,9 @@ public class NetworkModuleProcessor: BaseModuleProcessor, @unchecked Sendable {
         ConsoleFormatter.writeQueryProgress(queryName: "hostname_info", current: 2, total: totalSteps)
         let hostnameInfo = try await collectHostnameInfo()
         
-        // Network quality test - always runs (20-30 seconds to measure actual throughput)
+        // Network quality test: 20-30 seconds of real traffic, unless turned off
         ConsoleFormatter.writeQueryProgress(queryName: "network_quality", current: 3, total: totalSteps)
-        let networkQuality = try await collectNetworkQuality()
+        let networkQuality = try await networkQualityIfEnabled()
         
         ConsoleFormatter.writeQueryProgress(queryName: "wifi_network", current: 4, total: totalSteps)
         let wifiNetwork = try await collectWiFiNetwork()
@@ -80,7 +80,9 @@ public class NetworkModuleProcessor: BaseModuleProcessor, @unchecked Sendable {
         dictionary["managementAddress"] = addressSummary.managementAddress
         
         // Add extension data
-        dictionary["networkQuality"] = networkQuality
+        if let networkQuality {
+            dictionary["networkQuality"] = networkQuality
+        }
         
         // If SSID is unavailable due to location services, use first known network as fallback
         var updatedWifiNetwork = wifiNetwork
@@ -934,6 +936,15 @@ print(json.dumps(get_network_info()))
     
     // MARK: - Extension Tables
     
+    /// Nil, with nothing run, when NetworkQualityEnabled is off.
+    func networkQualityIfEnabled() async throws -> [String: Any]? {
+        guard configuration.networkQualityEnabled else {
+            ConsoleFormatter.writeInfo("Network quality test turned off by NetworkQualityEnabled")
+            return nil
+        }
+        return try await collectNetworkQuality()
+    }
+
     private func collectNetworkQuality() async throws -> [String: Any] {
         // macadmins extension network_quality columns:
         // dl_throughput_kbps, ul_throughput_kbps, dl_throughput_mbps, ul_throughput_mbps

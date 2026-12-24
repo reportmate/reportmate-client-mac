@@ -21,7 +21,7 @@ public enum HelperPolicy {
     public static let writableKeys: Set<String> = [
         "ApiUrl", "DeviceId", "CollectionInterval",
         "LogLevel", "StorageMode", "Timeout", "OsqueryPath", "OsqueryExtensionPath",
-        "ExtensionEnabled", "EnabledModules",
+        "ExtensionEnabled", "NetworkQualityEnabled", "EnabledModules",
     ]
 
     public static func canWrite(key: String, domain: String) -> Bool {

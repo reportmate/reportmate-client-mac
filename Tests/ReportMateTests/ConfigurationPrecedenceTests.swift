@@ -67,6 +67,7 @@ final class ConfigurationPrecedenceTests: XCTestCase {
         )
         XCTAssertNil(config.apiUrl)
         XCTAssertEqual(config.timeout, 300)
+        XCTAssertTrue(config.networkQualityEnabled)
         XCTAssertNil(config.moduleTimeoutSeconds)
     }
 
@@ -75,7 +76,7 @@ final class ConfigurationPrecedenceTests: XCTestCase {
             "ApiUrl": "https://p.example", "DeviceId": "D", "Passphrase": "P", "ApiKey": "K",
             "CollectionInterval": 60, "LogLevel": "debug", "EnabledModules": ["system"],
             "OsqueryPath": "/opt/osqueryi", "OsqueryExtensionPath": "/opt/ext",
-            "ExtensionEnabled": false, 
+            "ExtensionEnabled": false, "NetworkQualityEnabled": false,
             "Timeout": 42, "CompressPayload": false, "MaxRetryAttempts": 7,
             "QueryTimeoutSeconds": 11, "ExtensionQueryTimeoutSeconds": 12.5,
             "ModuleTimeoutSeconds": 13, "StorageMode": "deep",
@@ -96,6 +97,7 @@ final class ConfigurationPrecedenceTests: XCTestCase {
         XCTAssertEqual(config.osqueryPath, "/opt/osqueryi")
         XCTAssertEqual(config.osqueryExtensionPath, "/opt/ext")
         XCTAssertFalse(config.extensionEnabled)
+        XCTAssertFalse(config.networkQualityEnabled)
         XCTAssertEqual(config.timeout, 42)
         XCTAssertFalse(config.compressPayload)
         XCTAssertEqual(config.maxRetryAttempts, 7)

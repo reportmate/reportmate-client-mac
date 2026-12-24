@@ -75,7 +75,7 @@ public class ConfigurationManager {
         "ApiUrl", "DeviceId", "Passphrase", "ApiKey",
         "CollectionInterval", "LogLevel", "EnabledModules",
         "OsqueryPath", "OsqueryExtensionPath", "ExtensionEnabled",
-        "Timeout", "CompressPayload", "MaxRetryAttempts",
+        "NetworkQualityEnabled", "Timeout", "CompressPayload", "MaxRetryAttempts",
         "QueryTimeoutSeconds", "ExtensionQueryTimeoutSeconds", "ModuleTimeoutSeconds",
         "StorageMode",
     ]
@@ -237,6 +237,10 @@ public struct ReportMateConfiguration {
     /// This provides: mdm, macos_profiles, alt_system_info, and other macOS tables
     public var extensionEnabled: Bool = true
     
+    /// Run the bandwidth test (networkQuality) with the network module. It
+    /// moves real traffic, so a site can turn it off.
+    public var networkQualityEnabled: Bool = true
+
     public var timeout: Int = 300 // 5 minutes
 
     /// Gzip the check-in body before sending. Set CompressPayload to false in
@@ -291,6 +295,7 @@ public struct ReportMateConfiguration {
         if let osqueryPath = other["OsqueryPath"] as? String { self.osqueryPath = osqueryPath }
         if let extensionPath = other["OsqueryExtensionPath"] as? String { self.osqueryExtensionPath = extensionPath }
         if let extensionEnabled = other["ExtensionEnabled"] as? Bool { self.extensionEnabled = extensionEnabled }
+        if let networkQuality = other["NetworkQualityEnabled"] as? Bool { self.networkQualityEnabled = networkQuality }
         if let timeout = other["Timeout"] as? Int { self.timeout = timeout }
         if let compressPayload = other["CompressPayload"] as? Bool { self.compressPayload = compressPayload }
         if let maxRetryAttempts = other["MaxRetryAttempts"] as? Int { self.maxRetryAttempts = maxRetryAttempts }

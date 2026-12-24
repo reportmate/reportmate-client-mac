@@ -31,6 +31,7 @@ struct SettingsSnapshot: Equatable {
     var osqueryPath = "/usr/local/bin/osqueryi"
     var osqueryExtensionPath = ""
     var extensionEnabled = true
+    var networkQualityEnabled = true
     var enabledModules: Set<String> = []
 }
 
@@ -95,6 +96,7 @@ final class SettingsViewModel {
     var osqueryPath = "/usr/local/bin/osqueryi"
     var osqueryExtensionPath = ""
     var extensionEnabled = true
+    var networkQualityEnabled = true
 
     // MARK: - Default Enabled Modules
 
@@ -119,7 +121,7 @@ final class SettingsViewModel {
         "ApiUrl", "DeviceId",
         "CollectionInterval", "LogLevel", "StorageMode", "Timeout",
         "OsqueryPath", "OsqueryExtensionPath", "ExtensionEnabled",
-        "EnabledModules",
+        "NetworkQualityEnabled", "EnabledModules",
     ]
     private static let globalPrefsPath = "/Library/Preferences/com.github.reportmate.plist"
 
@@ -180,6 +182,7 @@ final class SettingsViewModel {
         snapshot.osqueryPath          = dict["OsqueryPath"]        as? String ?? "/usr/local/bin/osqueryi"
         snapshot.osqueryExtensionPath = dict["OsqueryExtensionPath"] as? String ?? ""
         snapshot.extensionEnabled     = dict["ExtensionEnabled"]   as? Bool   ?? true
+        snapshot.networkQualityEnabled = dict["NetworkQualityEnabled"] as? Bool ?? true
 
         let modules = dict["EnabledModules"] as? [String]
             ?? ["installs", "applications", "system", "management", "identity", "hardware", "peripherals", "security", "network", "inventory"]
@@ -205,6 +208,7 @@ final class SettingsViewModel {
         osqueryPath = snapshot.osqueryPath
         osqueryExtensionPath = snapshot.osqueryExtensionPath
         extensionEnabled = snapshot.extensionEnabled
+        networkQualityEnabled = snapshot.networkQualityEnabled
         enabledModules = snapshot.enabledModules
     }
 
@@ -219,6 +223,7 @@ final class SettingsViewModel {
             osqueryPath: osqueryPath,
             osqueryExtensionPath: osqueryExtensionPath,
             extensionEnabled: extensionEnabled,
+            networkQualityEnabled: networkQualityEnabled,
             enabledModules: enabledModules
         )
     }
@@ -251,6 +256,7 @@ final class SettingsViewModel {
         string("OsqueryPath", old.osqueryPath, new.osqueryPath)
         string("OsqueryExtensionPath", old.osqueryExtensionPath, new.osqueryExtensionPath)
         bool("ExtensionEnabled", old.extensionEnabled, new.extensionEnabled)
+        bool("NetworkQualityEnabled", old.networkQualityEnabled, new.networkQualityEnabled)
         if old.enabledModules != new.enabledModules, allowed("EnabledModules") {
             writes.append(.array("EnabledModules", new.enabledModules.sorted()))
         }
@@ -308,6 +314,7 @@ final class SettingsViewModel {
         case "OsqueryPath": snapshot.osqueryPath = target.osqueryPath
         case "OsqueryExtensionPath": snapshot.osqueryExtensionPath = target.osqueryExtensionPath
         case "ExtensionEnabled": snapshot.extensionEnabled = target.extensionEnabled
+        case "NetworkQualityEnabled": snapshot.networkQualityEnabled = target.networkQualityEnabled
         case "EnabledModules": snapshot.enabledModules = target.enabledModules
         default: break
         }

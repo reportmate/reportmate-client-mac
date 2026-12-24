@@ -66,7 +66,7 @@ public class DataCollectionService {
     public func collectSpecificModules(_ moduleIds: [String]) async throws -> [String: Any] {
         var moduleResults: [String: ModuleData] = [:]
 
-        for moduleId in moduleIds {
+        for moduleId in ModuleSelection.plan(requested: moduleIds, enabled: configuration.enabledModules).run {
             guard let processor = moduleProcessors[moduleId] else {
                 print("Warning: Module '\(moduleId)' not found, skipping...")
                 continue
