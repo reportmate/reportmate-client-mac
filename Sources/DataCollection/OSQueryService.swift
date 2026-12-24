@@ -5,6 +5,11 @@ import Foundation
 public class OSQueryService {
     private let configuration: ReportMateConfiguration
     private let osqueryPath: String
+    /// False when no candidate passed `BinaryTrust`; nothing at `osqueryPath` is ever run then.
+    private let osqueryTrusted: Bool
+    /// Arguments that put the binary in shell mode. Empty for an `osqueryi` path; `-S` when the
+    /// resolver fell back to the `osqueryd` inside the app bundle, which is the same binary.
+    private let shellArgs: [String]
     private let extensionPath: String?
     private var extensionAvailable: Bool = false
     private var extensionTablesChecked: Bool = false
@@ -22,13 +27,26 @@ public class OSQueryService {
         "puppet_facts", "google_chrome_profiles", "file_lines"
     ]
     
-    public init(configuration: ReportMateConfiguration) {
+    public convenience init(configuration: ReportMateConfiguration) {
+        self.init(configuration: configuration, osqueryTrust: BinaryTrust.trustedOsquery, extensionTrust: BinaryTrust.trustedExtension)
+    }
+
+    /// Each trust function maps a candidate path to the real path that may be executed, or
+    /// `nil` when it must not be. Tests substitute ones that skip the signature check.
+    init(
+        configuration: ReportMateConfiguration,
+        osqueryTrust: (String) -> String?,
+        extensionTrust: (String) -> String?
+    ) {
         self.configuration = configuration
-        self.osqueryPath = configuration.osqueryPath
-        
+        let binary = Self.resolveOsqueryBinary(configured: configuration.osqueryPath, trust: osqueryTrust)
+        self.osqueryPath = binary.path
+        self.shellArgs = binary.shellArgs
+        self.osqueryTrusted = binary.trusted
+
         // Extension support - load macadmins extension for additional tables
         if configuration.extensionEnabled {
-            self.extensionPath = Self.resolveExtensionPath(configured: configuration.osqueryExtensionPath)
+            self.extensionPath = Self.resolveExtensionPath(configured: configuration.osqueryExtensionPath, trust: extensionTrust)
             if let path = self.extensionPath {
                 ConsoleFormatter.writeDebug("OSQuery extension enabled: \(path)")
             } else {
@@ -55,24 +73,68 @@ public class OSQueryService {
         return false
     }
     
-    /// Check if osquery is available
+    /// Seconds `osquery --version` gets before the binary counts as unusable.
+    static let availabilityProbeTimeout: TimeInterval = 10
+
+    /// Check if osquery is available.
+    ///
+    /// osquery is the primary source but never a requirement: when this returns false every
+    /// module goes straight to its bash fallback. The probe is bounded, because a binary that
+    /// hangs here would otherwise spend the module's whole budget before any fallback runs,
+    /// and its answer is kept for the rest of the run so a broken install is probed only once.
     public func isAvailable() async -> Bool {
-        return await withCheckedContinuation { continuation in
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: osqueryPath)
-            task.arguments = ["--version"]
-            task.standardOutput = Pipe()
-            task.standardError = Pipe()
-            
-            do {
-                try task.run()
-                task.waitUntilExit()
-                continuation.resume(returning: task.terminationStatus == 0)
-            } catch {
-                continuation.resume(returning: false)
-            }
+        guard osqueryTrusted else { return false }
+        let key = ([osqueryPath] + shellArgs).joined(separator: " ")
+        if let known = Self.availability.value(for: key) {
+            return known
         }
+
+        let osqueryPath = self.osqueryPath
+        let shellArgs = self.shellArgs
+        let available = await Task.detached(priority: .userInitiated) { @Sendable () -> Bool in
+            OSQueryService.probeVersion(osqueryPath: osqueryPath, shellArgs: shellArgs)
+        }.value
+
+        if !available {
+            Self.warnOnce("osquery at \(osqueryPath) did not answer --version; using bash collection only")
+        }
+        Self.availability.set(available, for: key)
+        return available
     }
+
+    /// Runs `--version` and waits at most `availabilityProbeTimeout`, killing the process if it hangs.
+    private static func probeVersion(osqueryPath: String, shellArgs: [String]) -> Bool {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: osqueryPath)
+        task.arguments = shellArgs + ["--version"]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+
+        let exited = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in exited.signal() }
+        do {
+            try task.run()
+        } catch {
+            return false
+        }
+        if exited.wait(timeout: .now() + availabilityProbeTimeout) == .timedOut {
+            task.terminate()
+            if exited.wait(timeout: .now() + 2) == .timedOut {
+                kill(task.processIdentifier, SIGKILL)
+            }
+            return false
+        }
+        return task.terminationStatus == 0
+    }
+
+    /// Per-run cache of availability probes, keyed by the command line that was probed.
+    private final class AvailabilityCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var results: [String: Bool] = [:]
+        func value(for key: String) -> Bool? { lock.lock(); defer { lock.unlock() }; return results[key] }
+        func set(_ value: Bool, for key: String) { lock.lock(); results[key] = value; lock.unlock() }
+    }
+    private static let availability = AvailabilityCache()
     
     /// Check if a specific osquery extension table is available
     public func isTableAvailable(_ tableName: String) async -> Bool {
@@ -95,54 +157,133 @@ public class OSQueryService {
         }
     }
     
-    /// Resolve extension path from configuration or bundled location
-    private static func resolveExtensionPath(configured: String?) -> String? {
-        // 1. Try configured path (highest priority - user override)
-        if let configured = configured, FileManager.default.fileExists(atPath: configured) {
-            return configured
+    /// Where the osquery pkg means to put the real binary. `/usr/local/bin/osqueryi` is only a
+    /// symlink into this bundle, and the bundle does not always land here: when an earlier
+    /// osquery.app with the same bundle ID exists elsewhere, Installer relocates the new one
+    /// on top of it and the link is left pointing at nothing.
+    static let bundledOsquerydPath = "/opt/osquery/lib/osquery.app/Contents/MacOS/osqueryd"
+
+    /// Pick an osquery binary that can actually run.
+    ///
+    /// Tried in order: the configured path, the standard link, the pkg's intended location,
+    /// then any osquery.app found under `searchRoot` — which is where a relocated install ends
+    /// up. A candidate counts only when `trust` accepts it, and the path returned is the real
+    /// path `trust` checked, never the link: the runner is root, so a dangling link, a binary
+    /// in a directory someone else can write, or one not signed by osquery is skipped rather
+    /// than run. The app bundle's `osqueryd` needs `-S`, since that binary only acts as a shell
+    /// when invoked by the `osqueryi` name.
+    static func resolveOsqueryBinary(
+        configured: String,
+        fallbacks: [String] = ["/usr/local/bin/osqueryi", bundledOsquerydPath],
+        searchRoot: String = "/opt",
+        trust: (String) -> String? = BinaryTrust.trustedOsquery,
+        fileManager: FileManager = .default
+    ) -> (path: String, shellArgs: [String], trusted: Bool) {
+        let listed = [configured] + fallbacks
+        if let candidate = trust(configured) {
+            return (candidate, shellArgs(for: candidate), true)
         }
-        
-        // 2. Try standard installation location FIRST (installed by .pkg)
-        // This has proper root ownership which osquery requires for security
-        let installedPath = "/usr/local/reportmate/macadmins_extension.ext"
-        if FileManager.default.fileExists(atPath: installedPath) {
-            return installedPath
+        let found = fallbacks.lazy.compactMap(trust).first
+            ?? discovered.value(for: searchRoot) { discoverOsqueryBinaries(under: searchRoot, fileManager: fileManager) }
+                .lazy.compactMap(trust).first
+
+        guard let candidate = found else {
+            warnOnce("No trusted osquery found (tried \(listed.joined(separator: ", ")) and \(searchRoot)); using bash collection only")
+            return (configured, [], false)
         }
-        
-        // 3. Try bundled in Resources/extensions/ (SPM executable bundle)
-        // Fallback for development - may have permission warnings
-        // For SPM, the bundle is at .build/release/<Target>_<Target>.bundle/Resources/
+        warnOnce("osquery at \(configured) is missing or failed ownership or signature checks; using \(candidate)")
+        return (candidate, shellArgs(for: candidate), true)
+    }
+
+    private static func shellArgs(for candidate: String) -> [String] {
+        let isShellName = (candidate as NSString).lastPathComponent == "osqueryi"
+        return isShellName ? [] : ["-S"]
+    }
+
+    /// Discovery results per search root, so a device needing the search pays for it once a run
+    /// rather than once for every service built.
+    private final class DiscoveryCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var results: [String: [String]] = [:]
+        func value(for root: String, compute: () -> [String]) -> [String] {
+            lock.lock(); defer { lock.unlock() }
+            if let known = results[root] { return known }
+            let found = compute()
+            results[root] = found
+            return found
+        }
+    }
+    private static let discovered = DiscoveryCache()
+
+    /// Top-level `/opt` directories owned by package managers, never by an osquery install.
+    static let skippedSearchDirectories: Set<String> = ["homebrew", "local", "MacPorts"]
+
+    /// Every `osquery.app/Contents/MacOS/osqueryd` under `root`, searched a few levels deep,
+    /// without descending into app bundles or package-manager trees. Homebrew alone puts tens
+    /// of thousands of directories under `/opt`, which turns a sub-second walk into half a minute.
+    static func discoverOsqueryBinaries(under root: String, fileManager: FileManager = .default) -> [String] {
+        let rootURL = URL(fileURLWithPath: root)
+        guard let walker = fileManager.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else { return [] }
+
+        var found: [String] = []
+        let topLevel = rootURL.pathComponents.count + 1
+        let maxDepth = rootURL.pathComponents.count + 7
+        for case let url as URL in walker {
+            if url.pathComponents.count > maxDepth
+                || (url.pathComponents.count == topLevel && Self.skippedSearchDirectories.contains(url.lastPathComponent)) {
+                walker.skipDescendants()
+                continue
+            }
+            if url.lastPathComponent == "osquery.app" {
+                found.append(url.appendingPathComponent("Contents/MacOS/osqueryd").path)
+            }
+        }
+        return found.sorted()
+    }
+
+    /// A service is built per module query, so a broken path would otherwise log the same
+    /// warning dozens of times a run.
+    private static let warnedLock = NSLock()
+    nonisolated(unsafe) private static var warned: Set<String> = []
+
+    private static func warnOnce(_ message: String) {
+        warnedLock.lock()
+        let isNew = warned.insert(message).inserted
+        warnedLock.unlock()
+        if isNew { ConsoleFormatter.writeWarning(message) }
+    }
+
+    /// Resolve the extension from configuration or the installed and bundled locations.
+    ///
+    /// osquery runs the extension as its own child, so it gets the same trust bar as osquery:
+    /// the first candidate `trust` accepts wins, as the real path it checked. There is no
+    /// working-directory lookup; a root process must not run code from wherever it was started.
+    private static func resolveExtensionPath(configured: String?, trust: (String) -> String?) -> String? {
+        var candidates: [String] = []
+        if let configured = configured, !configured.isEmpty {
+            candidates.append(configured)
+        }
+        // Installed by the pkg, root-owned, which osquery itself requires when running as root.
+        candidates.append("/usr/local/reportmate/macadmins_extension.ext")
+        // Development builds: the SPM resource bundle, found directly or beside the executable.
         if let bundlePath = Bundle.main.resourcePath {
-            let bundledExt = "\(bundlePath)/extensions/macadmins_extension.ext"
-            if FileManager.default.fileExists(atPath: bundledExt) {
-                return bundledExt
+            candidates.append("\(bundlePath)/extensions/macadmins_extension.ext")
+        }
+        if let executablePath = Bundle.main.executablePath {
+            let executableDir = (executablePath as NSString).deletingLastPathComponent
+            candidates.append("\(executableDir)/ReportMate_ReportMate.bundle/Resources/extensions/macadmins_extension.ext")
+        }
+
+        for candidate in candidates where FileManager.default.fileExists(atPath: candidate) {
+            if let trusted = trust(candidate) {
+                return trusted
             }
+            warnOnce("osquery extension at \(candidate) failed ownership or signature checks; skipping it")
         }
-        
-        // 4. Try relative to executable (for development builds)
-        let executablePath = Bundle.main.executablePath ?? ""
-        let executableDir = (executablePath as NSString).deletingLastPathComponent
-        let relativeToExec = "\(executableDir)/ReportMate_ReportMate.bundle/Resources/extensions/macadmins_extension.ext"
-        if FileManager.default.fileExists(atPath: relativeToExec) {
-            return relativeToExec
-        }
-
-        // 5. Try development source paths (for local builds)
-        let devSourcePaths = [
-            // Relative to working directory
-            "Sources/Resources/extensions/macadmins_extension.ext",
-            "../Sources/Resources/extensions/macadmins_extension.ext"
-        ]
-
-        // Get current working directory to try relative paths
-        let cwd = FileManager.default.currentDirectoryPath
-        for devPath in devSourcePaths {
-            let fullPath = "\(cwd)/\(devPath)"
-            if FileManager.default.fileExists(atPath: fullPath) {
-                return fullPath
-            }
-        }
-
         return nil
     }
     
@@ -158,6 +299,7 @@ public class OSQueryService {
     /// do online I/O like `sofa_unpatched_cves` fetching the SOFA feed — from
     /// blocking the rest of a module's collection indefinitely.
     public func executeQuery(_ query: String) async throws -> [[String: Any]] {
+        guard osqueryTrusted else { throw OSQueryError.untrustedBinary(osqueryPath) }
         let useExtension = extensionPath != nil && Self.queryUsesExtensionTables(query)
         let timeout = useExtension
             ? configuration.extensionQueryTimeoutSeconds
@@ -167,6 +309,7 @@ public class OSQueryService {
         // closures don't capture `self` (avoids Swift 6 sending-closure data
         // race diagnostics for this non-Sendable class).
         let osqueryPath = self.osqueryPath
+        let shellArgs = self.shellArgs
         let extensionPath = self.extensionPath
 
         return try await withThrowingTaskGroup(of: QueryRunResult.self) { group in
@@ -178,6 +321,7 @@ public class OSQueryService {
                     rows = try await Self.runExtensionQuery(
                         query,
                         osqueryPath: osqueryPath,
+                        shellArgs: shellArgs,
                         extensionPath: extensionPath,
                         processBox: processBox
                     )
@@ -185,6 +329,7 @@ public class OSQueryService {
                     rows = try await Self.runSimpleQuery(
                         query,
                         osqueryPath: osqueryPath,
+                        shellArgs: shellArgs,
                         processBox: processBox
                     )
                 }
@@ -289,11 +434,11 @@ public class OSQueryService {
     /// Runs on a detached Task so the blocking pipe reads release the cooperative
     /// thread pool; on timeout, the parent will terminate the Process and the
     /// pipe will EOF, unblocking the read here.
-    private static func runSimpleQuery(_ query: String, osqueryPath: String, processBox: ProcessBox) async throws -> [[String: Any]] {
+    private static func runSimpleQuery(_ query: String, osqueryPath: String, shellArgs: [String], processBox: ProcessBox) async throws -> [[String: Any]] {
         let box = try await Task.detached(priority: .userInitiated) { () throws -> QueryRows in
             let task = Process()
             task.executableURL = URL(fileURLWithPath: osqueryPath)
-            task.arguments = ["--json", query]
+            task.arguments = shellArgs + ["--json", query]
 
             let outputPipe = Pipe()
             let errorPipe = Pipe()
@@ -346,28 +491,30 @@ public class OSQueryService {
         return box.rows
     }
     
+    /// Seconds the macadmins extension gets to register its tables before the query is sent.
+    static let extensionRegistrationDelay: TimeInterval = 7
+
     /// Execute an osquery query with extension support.
-    /// Uses a bash subshell that sleeps 7s before sending the query, giving the
-    /// macadmins extension time to register its tables. The bash process is the
-    /// one we kill on timeout — terminating it brings down the osqueryi child
-    /// and unblocks the pipe reads here.
-    private static func runExtensionQuery(_ query: String, osqueryPath: String, extensionPath: String, processBox: ProcessBox) async throws -> [[String: Any]] {
+    /// osquery is launched directly with an argument array — no shell, so no path or query
+    /// text is ever parsed as a command. The query reaches it on stdin only after
+    /// `extensionRegistrationDelay`, giving the macadmins extension time to register its
+    /// tables. On timeout osquery itself is killed, which closes the pipes read here.
+    private static func runExtensionQuery(_ query: String, osqueryPath: String, shellArgs: [String], extensionPath: String, processBox: ProcessBox) async throws -> [[String: Any]] {
         let box = try await Task.detached(priority: .userInitiated) { () throws -> QueryRows in
             let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/bin/bash")
+            task.executableURL = URL(fileURLWithPath: osqueryPath)
+            task.arguments = shellArgs + ["--json", "--extension", extensionPath, "--extensions_timeout", "15"]
 
-            let escapedQuery = query.replacingOccurrences(of: "'", with: "'\"'\"'")
-
-            let script = """
-            (sleep 7 && echo '\(escapedQuery)' && echo '.exit') | "\(osqueryPath)" --json --extension "\(extensionPath)" --extensions_timeout 15
-            """
-
-            task.arguments = ["-c", script]
-
+            let inputPipe = Pipe()
             let outputPipe = Pipe()
             let errorPipe = Pipe()
+            task.standardInput = inputPipe
             task.standardOutput = outputPipe
             task.standardError = errorPipe
+
+            // A query sent after osquery has already died must fail the write, not raise
+            // SIGPIPE and take the whole runner down with it.
+            _ = fcntl(inputPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
 
             do {
                 try task.run()
@@ -375,6 +522,13 @@ public class OSQueryService {
                 throw OSQueryError.processLaunchFailed(error)
             }
             processBox.attach(task)
+
+            let input = inputPipe.fileHandleForWriting
+            let script = Data("\(query)\n.exit\n".utf8)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + extensionRegistrationDelay) {
+                try? input.write(contentsOf: script)
+                try? input.close()
+            }
 
             let (outputData, errorData) = Self.drainConcurrently(
                 stdout: outputPipe.fileHandleForReading,
@@ -472,10 +626,11 @@ public class OSQueryService {
     
     /// Get osquery version
     public func getVersion() async throws -> String {
+        guard osqueryTrusted else { throw OSQueryError.untrustedBinary(osqueryPath) }
         return try await withCheckedThrowingContinuation { continuation in
             let task = Process()
             task.executableURL = URL(fileURLWithPath: osqueryPath)
-            task.arguments = ["--version"]
+            task.arguments = shellArgs + ["--version"]
             
             let outputPipe = Pipe()
             task.standardOutput = outputPipe
@@ -511,6 +666,7 @@ public enum OSQueryError: Error, LocalizedError {
     case invalidOutput(String)
     case jsonDecodingFailed(Error)
     case timeout(TimeInterval)
+    case untrustedBinary(String)
 
     public var errorDescription: String? {
         switch self {
@@ -524,6 +680,8 @@ public enum OSQueryError: Error, LocalizedError {
             return "Failed to decode JSON output: \(error.localizedDescription)"
         case .timeout(let seconds):
             return "OSQuery exceeded timeout of \(String(format: "%.0fs", seconds))"
+        case .untrustedBinary(let path):
+            return "No trusted osquery binary (refusing to run \(path))"
         }
     }
 }

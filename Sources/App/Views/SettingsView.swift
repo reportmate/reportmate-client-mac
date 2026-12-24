@@ -4,7 +4,12 @@
 //
 //  Main tab — centered app info header, then a 50/50 two-column layout.
 //  Left column: Connection + osquery. Right column: Collection Schedules + Modules.
-//  MDM-managed settings display a lock icon and are disabled.
+//  Below them, a read-only Services card lists the installed launchd jobs.
+//  Settings a profile manages are disabled (gray) and only the profile can
+//  change them; one banner under the header explains why, instead of a
+//  caption on every field. Other settings are editable; Save asks for an
+//  administrator's name and password, then writes them through the helper.
+//  When a profile manages every setting the tab is read-only, with no Save.
 //
 
 import SwiftUI
@@ -34,39 +39,31 @@ struct SettingsView: View {
     @State private var plistPopoverSchedule: String?
     @State private var plistContent: String = ""
 
+    /// Bound to the first field so the window opens with nothing focused rather
+    /// than drawing a focus ring on whichever control comes first; Tab still works.
+    @FocusState private var apiUrlFocused: Bool
+
     private var marketingVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–"
     }
 
+    /// CFBundleVersion holds every digit of the version (YYYYMMDDHHMM) so it always
+    /// increases; next to the date, only the time part is worth showing.
     private var buildNumber: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "–"
+        let full = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "–"
+        return full.count == 12 && full.allSatisfy(\.isNumber) ? String(full.suffix(4)) : full
     }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                // App info header
-                VStack(spacing: 6) {
-                    Image(nsImage: NSApp.applicationIconImage)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: 56, height: 56)
-                    Text("Managed Reports Runner")
-                        .font(.title2.bold())
-                    Text("Device telemetry collection & reporting")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("v\(marketingVersion) (\(buildNumber))")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                    HStack(spacing: 12) {
-                        Link("Documentation", destination: URL(string: "https://github.com/reportmate/reportmate-client-mac/wiki")!)
-                        Link("Report Issue", destination: URL(string: "https://github.com/reportmate/reportmate-client-mac/issues")!)
-                    }
-                    .font(.caption)
+                appInfoHeader
+
+                if viewModel.hasManagedSettings {
+                    ProfileManagedBanner()
                 }
-                .padding(.top, 4)
-                .padding(.bottom, 12)
+
+                Divider()
 
                 // Two-column layout — boxes stack within each column
                 HStack(alignment: .top, spacing: 16) {
@@ -85,9 +82,27 @@ struct SettingsView: View {
                     .frame(maxWidth: .infinity)
                 }
 
+                ServicesSection(
+                    prefixes: ["com.github.reportmate"],
+                    extraDaemonDirectories: [
+                        Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchDaemons").path
+                    ]
+                )
+
                 HStack {
-                    saveStatusLabel
+                    Text("v\(marketingVersion) (\(buildNumber))")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    HStack(spacing: 12) {
+                        Link("Documentation", destination: URL(string: "https://github.com/reportmate/reportmate-client-mac/wiki")!)
+                        Link("Report Issue", destination: URL(string: "https://github.com/reportmate/reportmate-client-mac/issues")!)
+                    }
+                    .font(.caption)
                     Spacer()
+                    saveStatusLabel
+                    if !viewModel.isFullyManaged {
+                        saveButtons
+                    }
                 }
                 .padding(.top, 4)
             }
@@ -96,10 +111,52 @@ struct SettingsView: View {
         .onAppear {
             viewModel.configure(client: xpcClient)
             viewModel.load()
+            Task { @MainActor in apiUrlFocused = false }
         }
     }
 
-    // MARK: - Auto-Save Status
+    // MARK: - App Info Header
+
+    @ViewBuilder
+    private var appInfoHeader: some View {
+        VStack(spacing: 8) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 72, height: 72)
+
+            Text("Managed Reports Runner")
+                .font(.largeTitle.bold())
+
+            Text("Device telemetry collection and reporting for managed fleets.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+
+        }
+        .padding(.top, 8)
+    }
+
+    // MARK: - Save
+
+    @ViewBuilder
+    private var saveButtons: some View {
+        Button("Revert") {
+            viewModel.revert()
+        }
+        .disabled(!viewModel.hasUnsavedChanges || viewModel.saveStatus == .saving)
+        .help("Discard changes that have not been saved")
+
+        Button("Save") {
+            Task { await viewModel.save() }
+        }
+        .keyboardShortcut("s", modifiers: .command)
+        .buttonStyle(.borderedProminent)
+        .disabled(!viewModel.hasUnsavedChanges || viewModel.saveStatus == .saving)
+        .help("An administrator name and password is needed to save")
+    }
+
+    // MARK: - Save Status
 
     @ViewBuilder
     private var saveStatusLabel: some View {
@@ -130,6 +187,7 @@ struct SettingsView: View {
                 settingRow("ApiUrl", label: "API URL") {
                     TextField("https://reportmate.example.com", text: $viewModel.apiUrl)
                         .textFieldStyle(.roundedBorder)
+                        .focused($apiUrlFocused)
                 }
 
                 settingRow("DeviceId", label: "Device ID") {
@@ -137,10 +195,7 @@ struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                 }
 
-                settingRow("Passphrase", label: "Passphrase") {
-                    SecureField("Client passphrase", text: $viewModel.passphrase)
-                        .textFieldStyle(.roundedBorder)
-                }
+                passphraseRow
 
                 settingRow("ValidateSSL") {
                     Toggle("Validate SSL Certificates", isOn: $viewModel.validateSSL)
@@ -150,6 +205,34 @@ struct SettingsView: View {
         } label: {
             Label("Connection", systemImage: "network")
                 .font(.headline)
+        }
+    }
+
+    /// Status only: the passphrase is never shown or edited here.
+    @ViewBuilder
+    private var passphraseRow: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Passphrase")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            switch viewModel.passphraseState {
+            case .managed:
+                HStack(spacing: 6) {
+                    Text("Set by profile")
+                    Label("Managed", systemImage: "lock.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            case .set:
+                Text("Set")
+            case .notSet:
+                Text("Not set")
+            }
+            if viewModel.passphraseState != .managed {
+                Text("Set by a configuration profile.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -324,12 +407,6 @@ struct SettingsView: View {
                         moduleCard(module: module, managed: managed)
                     }
                 }
-
-                if managed {
-                    Label("Managed by MDM", systemImage: "lock.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
             }
             .padding(.vertical, 8)
         } label: {
@@ -387,11 +464,6 @@ struct SettingsView: View {
             }
             content()
                 .disabled(managed)
-            if managed {
-                Label("Managed by MDM", systemImage: "lock.fill")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
         }
     }
 }

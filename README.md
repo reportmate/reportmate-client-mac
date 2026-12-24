@@ -4,6 +4,8 @@ ReportMate Client-side macOS application for gathering endpoint telemetry for mo
 
 Written in Swift 6.2. Designed to run as a native macOS binary with async/await and modern concurrency. It collects detailed device information using `osquery` with bash and Python fallbacks, and securely transmits it to the ReportMate API.
 
+Development guide: [wiki](wiki/README.md)
+
 ## Quick Start
 
 ### Prerequisites
@@ -242,16 +244,16 @@ After deployment, files are organized following macOS conventions:
 
 ```bash
 # Run data collection (default action)
-/usr/local/reportmate/managedreportsrunner run [--force] [--device-id ID] [--api-url URL]
+managedreportsrunner run [--force] [--device-id ID] [--api-url URL]
 
 # Test configuration and connectivity  
-/usr/local/reportmate/managedreportsrunner test [--verbose]
+managedreportsrunner test [--verbose]
 
 # Display system information
-/usr/local/reportmate/managedreportsrunner info [--json]
+managedreportsrunner info [--json]
 
 # Install and configure
-sudo /usr/local/reportmate/managedreportsrunner install --api-url URL [--device-id ID] [--api-key KEY]
+sudo managedreportsrunner install --api-url URL [--device-id ID] [--api-key KEY]
 ```
 
 ## Configuration Management
@@ -523,13 +525,14 @@ ReportMate requires **Full Disk Access** and other privacy permissions to collec
 - System Policy Admin Files - MDM enrollment data, configuration profiles
 
 **For Enterprise Deployment:**
-Deploy the `ReportMate-PrivacyPermissions.mobileconfig` via your MDM solution (Jamf Pro, Intune, Workspace ONE, etc.) to automatically grant permissions across all managed devices.
+Deploy [`Sources/Resources/profiles/ReportMate-FullDiskAccess.mobileconfig`](Sources/Resources/profiles/ReportMate-FullDiskAccess.mobileconfig) through your MDM (Jamf Pro, Intune, Workspace ONE, and so on). First replace the placeholder Team ID in the app's code requirements with the Team ID that signs your build.
 
-**Full Documentation:** See [PRIVACY_PROFILE_README.md](PRIVACY_PROFILE_README.md) for:
-- Detailed permission explanations
-- MDM deployment guides
-- Team ID configuration
-- Troubleshooting steps
-- Verification commands
+The profile grants access to the app's bundle identifier, `com.github.reportmate`. The app has a single executable, `Contents/MacOS/managedreportsrunner`, which is the window, the privileged helper, the usage watcher and the collector, so a single grant covers all of them. System Settings shows one locked **Managed Reports Runner** entry that users cannot switch off. The profile also grants access to osquery (`io.osquery.agent`) and the macadmins extension, which run as their own processes.
+
+Check that the code requirement matches your signed build:
+
+```bash
+codesign -dr - "/Applications/Utilities/Managed Reports Runner.app"
+```
 
 This project represents a complete rewrite optimized for macOS while maintaining compatibility with the ReportMate ecosystem. The build system provides a complete solution for developing, testing, and distributing the ReportMate macOS client with comprehensive tooling for code signing, packaging, and deployment.

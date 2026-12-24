@@ -1,4 +1,5 @@
 import Foundation
+import Yams
 
 /// Installs module processor - uses osquery first with bash fallback
 /// Supports both Munki (macOS) and Cimian (cross-platform) managed installs
@@ -24,7 +25,15 @@ public class InstallsModuleProcessor: BaseModuleProcessor, @unchecked Sendable {
         let homebrew = try await collectHomebrewPackages()
         
         ConsoleFormatter.writeQueryProgress(queryName: "munki_log", current: 3, total: totalSteps)
-        let runLog = try await collectMunkiRunLog()
+        // Newer Munki builds write structured session reports; when present they replace the
+        // log slicing and the regex attribution below, and the legacy plist path is untouched.
+        let sessionReports = MunkiSessionReportReader.read()
+        let runLog: String
+        if let reports = sessionReports, !reports.runLog.isEmpty {
+            runLog = reports.runLog
+        } else {
+            runLog = try await collectMunkiRunLog()
+        }
 
         ConsoleFormatter.writeQueryProgress(queryName: "munki_info", current: 4, total: totalSteps)
         let info = try await collectMunkiInfo(runLog: runLog)
@@ -155,10 +164,15 @@ public class InstallsModuleProcessor: BaseModuleProcessor, @unchecked Sendable {
             } ?? [:]
         ]
         
-        // Inject newly installed items info for event message generation
+        // Inject newly installed/removed items info for event message generation
         if var munkiDict = installsData["munki"] as? [String: Any] {
             munkiDict["newlyInstalledCount"] = info["newlyInstalledCount"] as? Int ?? 0
             munkiDict["newlyInstalledItems"] = info["newlyInstalledItems"] as? [[String: String]] ?? []
+            munkiDict["newlyRemovedCount"] = info["newlyRemovedCount"] as? Int ?? 0
+            munkiDict["newlyRemovedItems"] = info["newlyRemovedItems"] as? [[String: String]] ?? []
+            if let reports = sessionReports {
+                munkiDict = Self.applySessionReports(reports, to: munkiDict)
+            }
             installsData["munki"] = munkiDict
         }
         
@@ -170,6 +184,100 @@ public class InstallsModuleProcessor: BaseModuleProcessor, @unchecked Sendable {
         return BaseModuleData(moduleId: moduleId, data: installsData)
     }
     
+    // MARK: - Structured session reports (newer Munki builds)
+
+    /// Merges Munki's session reports into the `munki` payload using the field names the
+    /// Windows client sends for Cimian, so the dashboard reads both platforms the same way.
+    /// Sessions stay snake_case as written; events and items are camelCase.
+    static func applySessionReports(_ reports: MunkiSessionReports, to munki: [String: Any]) -> [String: Any] {
+        var dict = munki
+        dict["sessions"] = Array(reports.sessions.prefix(20))
+        dict["events"] = reports.events.map { event -> [String: Any] in
+            var e = MunkiSessionReportReader.camelCased(event)
+            // Windows names these `package` and `version` on the wire.
+            if let name = event["package_name"] { e["package"] = name }
+            if let version = event["package_version"] { e["version"] = version }
+            return e
+        }
+        dict["totalSessions"] = reports.totalSessions
+        if let id = reports.sessionId { dict["sessionId"] = id }
+        if let runType = reports.runType { dict["runType"] = runType }
+        if let duration = reports.durationSeconds { dict["durationSeconds"] = duration }
+        if let status = reports.status { dict["lastSessionStatus"] = status }
+        dict["warningItems"] = reports.warningItems
+        dict["errorItems"] = reports.errorItems
+        if let version = reports.environment["munki_version"] as? String, !version.isEmpty,
+           (dict["version"] as? String ?? "").isEmpty
+        {
+            dict["version"] = version
+        }
+        if let clientId = reports.environment["client_identifier"] as? String, !clientId.isEmpty, dict["clientIdentifier"] == nil {
+            dict["clientIdentifier"] = clientId
+        }
+
+        // Per-item fields from items.json, keyed by exact name. lastError / lastWarning
+        // from the report replace the regex attribution when present.
+        var byName: [String: [String: Any]] = [:]
+        for record in reports.items {
+            if let name = record["item_name"] as? String { byName[name] = record }
+        }
+        var errorByName: [String: String] = [:]
+        for problem in reports.errorItems {
+            if let name = problem["name"] as? String, let message = problem["message"] as? String, errorByName[name] == nil {
+                errorByName[name] = message
+            }
+        }
+        var warningByName: [String: String] = [:]
+        for problem in reports.warningItems {
+            if let name = problem["name"] as? String, let message = problem["message"] as? String, warningByName[name] == nil {
+                warningByName[name] = message
+            }
+        }
+        if let items = dict["items"] as? [[String: Any]] {
+            dict["items"] = items.map { item -> [String: Any] in
+                var i = item
+                let name = item["name"] as? String ?? ""
+                if let record = byName[name] {
+                    i["itemName"] = record["item_name"]
+                    i["itemType"] = record["item_type"]
+                    i["currentStatus"] = record["current_status"]
+                    i["mappedStatus"] = record["current_status"]
+                    i["latestVersion"] = record["latest_version"]
+                    i["lastSeenInSession"] = record["last_seen_in_session"] ?? ""
+                    i["lastAttemptTime"] = record["last_attempt_time"] ?? ""
+                    i["lastAttemptStatus"] = record["last_attempt_status"] ?? ""
+                    i["lastUpdate"] = record["last_update"] ?? ""
+                    i["failureCount"] = record["failure_count"] ?? 0
+                    i["warningCount"] = record["warning_count"] ?? 0
+                    i["installCount"] = 0
+                    if let action = record["action_performed"] { i["actionPerformed"] = action }
+                    if let installed = record["installed_version"] as? String, !installed.isEmpty { i["installedVersion"] = installed }
+                    if let lastError = record["last_error"] as? String, !lastError.isEmpty { i["lastError"] = lastError }
+                    if let lastWarning = record["last_warning"] as? String, !lastWarning.isEmpty { i["lastWarning"] = lastWarning }
+                    // The install-loop guard reports a held package as two messages:
+                    // what the loop is, then what the package's own checks keep finding.
+                    if let messages = record["warning_messages"] as? [String], !messages.isEmpty {
+                        i["warningMessages"] = messages
+                        i["lastWarning"] = messages.joined(separator: "\n")
+                    }
+                    // Always report the loop state, under both names Cimian uses.
+                    // Sending it only when the fork happened to set it left the
+                    // field absent from nearly every Mac item, so a dashboard
+                    // that reads it saw no Munki loops at all.
+                    let loop = record["install_loop_detected"] as? Bool ?? false
+                    i["hasInstallLoop"] = loop
+                    i["installLoopDetected"] = loop
+                    if let code = record["status_reason_code"] as? String, !code.isEmpty { i["statusReasonCode"] = code }
+                    if let reason = record["status_reason"] as? String, !reason.isEmpty { i["statusReason"] = reason }
+                }
+                if let message = errorByName[name], (i["lastError"] as? String ?? "").isEmpty { i["lastError"] = message }
+                if let message = warningByName[name], (i["lastError"] as? String ?? "").isEmpty, (i["lastWarning"] as? String ?? "").isEmpty { i["lastWarning"] = message }
+                return i
+            }
+        }
+        return dict
+    }
+
     // MARK: - Per-item message consolidation (precise regex extraction)
     
     /// Known Munki warning/error message patterns with a capture group for the exact item name.
@@ -222,6 +330,41 @@ public class InstallsModuleProcessor: BaseModuleProcessor, @unchecked Sendable {
         return nil
     }
     
+    /// Transient network conditions hit while downloading an installer.
+    ///
+    /// Munki records these in ProblemInstalls because the item could not be installed
+    /// on this run, but they are not install failures: nothing is wrong with the package
+    /// or the device, and Munki retries on the next run. They are routine on laptops that
+    /// sleep, roam between networks, or leave the campus network mid-download.
+    ///
+    /// Text-based fallback, used alongside Munki's `download_error_is_transient`.
+    /// That key is the better signal — Munki derives it from the NSURLError code
+    /// rather than the localized description — and a `true` there is enough on its
+    /// own. This still runs when the key is absent (older Munki) or `false`, since
+    /// Munki loses the original code on its catch-all path and rethrows as
+    /// `.download(errorCode: -1, ...)`, which can carry a genuinely transient
+    /// description. Either signal saying "transient" is treated as transient.
+    ///
+    /// This is deliberately an allowlist of known-transient conditions rather than a
+    /// `"Download failed:"` prefix match. Munki raises insufficient disk space through the
+    /// same `FetchError.download` case, so it carries the identical prefix while being a
+    /// real, actionable failure that must keep surfacing as an error. Anything not matched
+    /// here stays an error.
+    static func isTransientDownloadFailure(_ note: String) -> Bool {
+        guard note.hasPrefix("Download failed:") else { return false }
+        let lower = note.lowercased()
+        // NSURLError descriptions, as surfaced by Munki's FetchError description.
+        let transientConditions = [
+            "the network connection was lost",               // NSURLErrorNetworkConnectionLost (-1005)
+            "the request timed out",                         // NSURLErrorTimedOut (-1001)
+            "the internet connection appears to be offline",  // NSURLErrorNotConnectedToInternet (-1009)
+            "could not connect to the server",               // NSURLErrorCannotConnectToHost (-1004)
+            "a server with the specified hostname could not be found", // NSURLErrorCannotFindHost (-1003)
+            "network connection was interrupted",
+        ]
+        return transientConditions.contains { lower.contains($0) }
+    }
+
     /// Attach warnings and errors to their respective items using precise name extraction.
     /// Each raw message from Munki's Warnings[] / Errors[] plist arrays is matched to an item
     /// by extracting the exact item name from the message using known Munki patterns.
@@ -256,6 +399,18 @@ public class InstallsModuleProcessor: BaseModuleProcessor, @unchecked Sendable {
             let message = rawMessage.hasPrefix("ERROR: ") ? String(rawMessage.dropFirst(7)) : rawMessage
             guard !message.isEmpty else { continue }
             if let idx = findItem(for: message) {
+                // A transient download failure is not an install failure — the item is
+                // still pending and Munki retries next run. Record it as a warning so it
+                // stays visible without counting against the device.
+                if isTransientDownloadFailure(message) {
+                    if result[idx].lastWarning.isEmpty {
+                        result[idx].lastWarning = message
+                    }
+                    if result[idx].pendingReason.isEmpty {
+                        result[idx].pendingReason = message
+                    }
+                    continue
+                }
                 if result[idx].lastError.isEmpty {
                     result[idx].lastError = message
                 }
@@ -734,11 +889,19 @@ public class InstallsModuleProcessor: BaseModuleProcessor, @unchecked Sendable {
             removalResultsMap[name] = (status: status, time: timeStr)
         }
         
-        // Build lookup: ProblemInstalls name → note (error detail)
+        // Build lookup: ProblemInstalls name → note (error detail), plus the set of
+        // items Munki itself flagged as a transient network failure. Munki records
+        // download_error_is_transient from the NSURLError code, which is a far more
+        // reliable signal than reading the localized description; older clients
+        // don't emit it, so the text heuristic remains as a fallback.
         var problemInstallsMap: [String: String] = [:]
+        var munkiTransientNames = Set<String>()
         for item in problemInstalls {
             guard let name = item["name"] as? String else { continue }
             problemInstallsMap[name] = item["note"] as? String ?? ""
+            if item["download_error_is_transient"] as? Bool == true {
+                munkiTransientNames.insert(name)
+            }
         }
         
         // Build sets for pending items
@@ -795,8 +958,14 @@ public class InstallsModuleProcessor: BaseModuleProcessor, @unchecked Sendable {
                 item.status = result.status == 0 ? "removed" : "install_failed"
                 if !result.time.isEmpty { item.endTime = result.time }
             } else if let note = problemInstallsMap[name] {
-                item.status = "install_failed"
-                if !note.isEmpty { item.lastError = note }
+                if munkiTransientNames.contains(name) || Self.isTransientDownloadFailure(note) {
+                    // Still wanted, just not downloaded yet — Munki retries next run.
+                    item.status = "pending_install"
+                    item.lastWarning = note
+                } else {
+                    item.status = "install_failed"
+                    if !note.isEmpty { item.lastError = note }
+                }
             } else if itemsToRemoveNames.contains(name) {
                 item.status = "pending_removal"
             } else if installed {
@@ -923,6 +1092,9 @@ public class InstallsModuleProcessor: BaseModuleProcessor, @unchecked Sendable {
             return "Uninstalled"
             
         case "pending_install":
+            // A transient download failure explains the pending state better than
+            // "Not yet installed" — surface it rather than the generic reason.
+            if !item.lastWarning.isEmpty { return item.lastWarning }
             if installedVersion.isEmpty {
                 return "Not yet installed"
             }
@@ -949,7 +1121,8 @@ public class InstallsModuleProcessor: BaseModuleProcessor, @unchecked Sendable {
     /// Munki catalogs are root-level arrays of pkgsinfo dicts and can be 10-50 MB;
     /// shell-based approaches (PlistBuddy loops, plutil | JSON pipe) are too slow.
     private func collectCatalogMetadata() async throws -> [String: (category: String, developer: String)] {
-        let catalogsPath = "/Library/Managed Installs/catalogs"
+        // Overridable so the parser can be exercised against arbitrary catalogs.
+        let catalogsPath = ProcessInfo.processInfo.environment["REPORTMATE_CATALOGS_DIR"] ?? "/Library/Managed Installs/catalogs"
         var metadata: [String: (category: String, developer: String)] = [:]
         
         guard FileManager.default.fileExists(atPath: catalogsPath),
@@ -963,9 +1136,17 @@ public class InstallsModuleProcessor: BaseModuleProcessor, @unchecked Sendable {
             let catalogPath = "\(catalogsPath)/\(catalogFile)"
             let url = URL(fileURLWithPath: catalogPath)
             
-            guard let data = try? Data(contentsOf: url),
-                  let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
-                  let items = plist as? [[String: Any]] else {
+            // Munki repos carry catalogs as plist or YAML; the on-disk copy keeps
+            // whichever the server sent, so accept both.
+            guard let data = try? Data(contentsOf: url) else { continue }
+            var items: [[String: Any]] = []
+            if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+               let plistItems = plist as? [[String: Any]] {
+                items = plistItems
+            } else if let text = String(data: data, encoding: .utf8),
+                      let yaml = try? Yams.load(yaml: text) as? [[String: Any]] {
+                items = yaml
+            } else {
                 continue
             }
             

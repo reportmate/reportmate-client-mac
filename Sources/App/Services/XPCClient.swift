@@ -37,9 +37,9 @@ final class XPCClient: NSObject {
 
     enum HelperStatus: String {
         case unknown = "Unknown"
-        case registered = "Registered"
-        case notRegistered = "Not Registered"
-        case requiresApproval = "Requires Approval"
+        case registered = "Installed"
+        case requiresApproval = "Needs Approval"
+        case notRegistered = "Not Installed"
     }
 
     override init() {
@@ -48,12 +48,9 @@ final class XPCClient: NSObject {
 
     // MARK: - Setup (called on app launch)
 
-    /// Checks helper status, attempts registration if needed, and connects.
+    /// Checks whether the helper is registered, then connects.
     func setup() {
         checkHelperStatus()
-        if helperStatus == .notRegistered || helperStatus == .unknown {
-            registerHelper()
-        }
         connect()
     }
 
@@ -63,6 +60,12 @@ final class XPCClient: NSObject {
         guard connection == nil else { return }
 
         let conn = NSXPCConnection(machServiceName: kHelperMachServiceName, options: .privileged)
+        // The helper is this same signed executable, so pin it to our own
+        // designated requirement. An unsigned build has none, and the helper
+        // refuses unsigned clients anyway.
+        if let requirement = CodeIdentity.ownDesignatedRequirement {
+            conn.setCodeSigningRequirement(requirement)
+        }
         conn.remoteObjectInterface = NSXPCInterface(with: HelperXPCProtocol.self)
         conn.exportedInterface = NSXPCInterface(with: HelperXPCClientProtocol.self)
         conn.exportedObject = self
@@ -93,37 +96,18 @@ final class XPCClient: NSObject {
         connection = nil
     }
 
-    // MARK: - Helper Registration
+    // MARK: - Helper Status
 
-    func registerHelper() {
-        let service = SMAppService.daemon(plistName: kHelperPlistName)
-        do {
-            try service.register()
-            helperStatus = .registered
-            connectionError = nil
-        } catch let error as NSError {
-            switch service.status {
-            case .requiresApproval:
-                helperStatus = .requiresApproval
-                connectionError = "Helper requires approval in System Settings > Login Items"
-            default:
-                helperStatus = .notRegistered
-                connectionError = "Helper registration failed (\(error.code)): \(error.localizedDescription)"
-            }
-        }
-    }
-
+    /// The package's postinstall registers the helper with SMAppService
+    /// (`managedreportsrunner --register-daemons`, as root); the window only
+    /// reads the registration, so a standard user is never asked to approve it.
+    /// A managed login-items profile for the bundle identifier approves it.
     func checkHelperStatus() {
-        let service = SMAppService.daemon(plistName: kHelperPlistName)
-        switch service.status {
-        case .enabled:
-            helperStatus = .registered
-        case .requiresApproval:
-            helperStatus = .requiresApproval
-        case .notRegistered, .notFound:
-            helperStatus = .notRegistered
-        @unknown default:
-            helperStatus = .unknown
+        switch SMAppService.daemon(plistName: kHelperPlistName).status {
+        case .enabled: helperStatus = .registered
+        case .requiresApproval: helperStatus = .requiresApproval
+        case .notRegistered, .notFound: helperStatus = .notRegistered
+        @unknown default: helperStatus = .unknown
         }
     }
 
@@ -240,82 +224,56 @@ final class XPCClient: NSObject {
 
     // MARK: - Preference Management
 
-    func setStringPreference(key: String, value: String) {
-        if helperAvailable {
-            connect()
-            helperProxy { proxy in
-                proxy.setPreference(key: key, stringValue: value, domain: kReportMatePreferenceDomain) { _ in }
-            }
-        } else {
-            writePreferenceDirect(key: key, value: value)
+    // Machine settings are written only by the privileged helper, and only
+    // with an administrator's authorization from the Save prompt. Each call
+    // waits for the helper's reply; a refused or missing helper counts as a
+    // failed write.
+
+    func setStringPreference(key: String, value: String, authorization: Data) async -> Bool {
+        await callHelper { proxy, reply in
+            proxy.setPreference(key: key, stringValue: value, domain: kReportMatePreferenceDomain, authorization: authorization, withReply: reply)
         }
     }
 
-    func setBoolPreference(key: String, value: Bool) {
-        if helperAvailable {
-            connect()
-            helperProxy { proxy in
-                proxy.setBoolPreference(key: key, boolValue: value, domain: kReportMatePreferenceDomain) { _ in }
-            }
-        } else {
-            writePreferenceDirect(key: key, value: value ? "true" : "false", type: "-bool")
+    func setBoolPreference(key: String, value: Bool, authorization: Data) async -> Bool {
+        await callHelper { proxy, reply in
+            proxy.setBoolPreference(key: key, boolValue: value, domain: kReportMatePreferenceDomain, authorization: authorization, withReply: reply)
         }
     }
 
-    func setIntPreference(key: String, value: Int) {
-        if helperAvailable {
-            connect()
-            helperProxy { proxy in
-                proxy.setIntPreference(key: key, intValue: value, domain: kReportMatePreferenceDomain) { _ in }
-            }
-        } else {
-            writePreferenceDirect(key: key, value: String(value), type: "-int")
+    func setIntPreference(key: String, value: Int, authorization: Data) async -> Bool {
+        await callHelper { proxy, reply in
+            proxy.setIntPreference(key: key, intValue: value, domain: kReportMatePreferenceDomain, authorization: authorization, withReply: reply)
         }
     }
 
-    func setArrayPreference(key: String, value: [String]) {
-        if helperAvailable {
-            connect()
-            helperProxy { proxy in
-                proxy.setArrayPreference(key: key, arrayValue: value, domain: kReportMatePreferenceDomain) { _ in }
-            }
-        } else {
-            writeArrayPreferenceDirect(key: key, value: value)
+    func setArrayPreference(key: String, value: [String], authorization: Data) async -> Bool {
+        await callHelper { proxy, reply in
+            proxy.setArrayPreference(key: key, arrayValue: value, domain: kReportMatePreferenceDomain, authorization: authorization, withReply: reply)
         }
     }
 
-    func removePreference(key: String) {
-        if helperAvailable {
-            connect()
-            helperProxy { proxy in
-                proxy.removePreference(key: key, domain: kReportMatePreferenceDomain) { _ in }
-            }
-        } else {
-            deletePreferenceDirect(key: key)
+    func removePreference(key: String, authorization: Data) async -> Bool {
+        await callHelper { proxy, reply in
+            proxy.removePreference(key: key, domain: kReportMatePreferenceDomain, authorization: authorization, withReply: reply)
         }
     }
 
-    // MARK: - Direct Preference Writes (user-level fallback)
-
-    private func writePreferenceDirect(key: String, value: String, type: String = "-string") {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
-        task.arguments = ["write", kReportMatePreferenceDomain, key, type, value]
-        try? task.run()
-    }
-
-    private func writeArrayPreferenceDirect(key: String, value: [String]) {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
-        task.arguments = ["write", kReportMatePreferenceDomain, key, "-array"] + value
-        try? task.run()
-    }
-
-    private func deletePreferenceDirect(key: String) {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
-        task.arguments = ["delete", kReportMatePreferenceDomain, key]
-        try? task.run()
+    /// Calls the helper and waits for its reply; a refused or broken connection
+    /// counts as a failed write rather than leaving the caller waiting.
+    private func callHelper(
+        _ body: @escaping @Sendable (HelperXPCProtocol, @escaping @Sendable (Bool) -> Void) -> Void
+    ) async -> Bool {
+        connect()
+        guard let conn = connection else { return false }
+        return await withCheckedContinuation { continuation in
+            let once = ResumeOnce(continuation)
+            guard let proxy = conn.remoteObjectProxyWithErrorHandler({ _ in once.resume(false) }) as? HelperXPCProtocol else {
+                once.resume(false)
+                return
+            }
+            body(proxy) { ok in once.resume(ok) }
+        }
     }
 
     // MARK: - Private
@@ -370,6 +328,25 @@ final class XPCClient: NSObject {
     }
 }
 
+/// Resumes a continuation exactly once, whichever of the reply or the
+/// connection error arrives first.
+private final class ResumeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+
+    init(_ continuation: CheckedContinuation<Bool, Never>) {
+        self.continuation = continuation
+    }
+
+    func resume(_ value: Bool) {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: value)
+    }
+}
+
 // MARK: - HelperXPCClientProtocol
 
 extension XPCClient: HelperXPCClientProtocol {
@@ -396,10 +373,12 @@ extension XPCClient: HelperXPCClientProtocol {
     }
 
     private static nonisolated func parseLogLevel(_ line: String) -> OutputLine.LogLevel {
-        if line.contains("[ERROR]") || line.contains("✗") { return .error }
-        if line.contains("[WARNING]") || line.contains("⚠") { return .warning }
-        if line.contains("[SUCCESS]") || line.contains("✓") { return .success }
-        if line.contains("[DEBUG]") { return .debug }
-        return .info
+        switch LogLineLevel.classify(line) {
+        case .error: .error
+        case .warning: .warning
+        case .success: .success
+        case .debug: .debug
+        case .info, .header: .info
+        }
     }
 }

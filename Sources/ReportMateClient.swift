@@ -1,11 +1,17 @@
 import ArgumentParser
 import Foundation
 import Logging
+import ReportMateLogging
 
-/// ReportMate macOS Client - Device data collection and reporting
-@main
-struct ReportMateClient: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(
+/// ReportMate macOS Client - Device data collection and reporting.
+///
+/// The command lives in a library the app's one executable runs: the
+/// LaunchDaemons start `Contents/MacOS/managedreportsrunner` with collector
+/// arguments, so macOS privacy controls see one client, the app.
+public struct ReportMateClient: AsyncParsableCommand {
+    public init() {}
+
+    public static let configuration = CommandConfiguration(
         commandName: "managedreportsrunner",
         abstract: "ReportMate - Device data collection and reporting",
         version: AppVersion.current
@@ -25,6 +31,9 @@ struct ReportMateClient: AsyncParsableCommand {
     @Flag(name: .long, help: "Transmit cached data only, do not collect new data")
     var transmitOnly: Bool = false
     
+    @Flag(name: .long, help: "Send a check-in with device identity only (no modules) and exit")
+    var hello: Bool = false
+
     @Option(name: .long, help: "Run specific module only")
     var runModule: String?
     
@@ -48,14 +57,23 @@ struct ReportMateClient: AsyncParsableCommand {
     
     @Flag(name: .long, help: "Build executable package")
     var build: Bool = false
+
+    @Option(name: .long, help: "Wait a random number of seconds, from 0 up to this many, before starting (spreads scheduled runs across the fleet)")
+    var randomDelay: Int?
     
     // MARK: - Main Execution
     
-    mutating func run() async throws {
+    public mutating func run() async throws {
         // Check for root privileges (required for system data collection and writing to /Library)
         guard getuid() == 0 else {
             fputs("ERROR: You must run this as root!\n", stderr)
             throw ExitCode.failure
+        }
+
+        // launchd has no trigger jitter, so the calendar-scheduled daemons pass
+        // --random-delay and the wait happens here rather than in a shell.
+        if let randomDelay, randomDelay > 0 {
+            try await Task.sleep(for: .seconds(Int.random(in: 0...randomDelay)))
         }
         
         // Display startup banner
@@ -68,11 +86,22 @@ struct ReportMateClient: AsyncParsableCommand {
         // -vv (level 2) enables progress bars, -vvv (level 3) enables debug output
         ConsoleFormatter.setVerboseLevel(verbose)
         
-        // Configure logging
+        // Configure logging: the file is the log, the console is only what -v asks for.
+        // The file always carries INFO and up; -vvv lowers it to DEBUG.
+        let logDirectory = "/Library/Managed Reports/logs"
+        LaunchdLogTrimmer.trim(directory: logDirectory)
+        let logFile = RollingLogFile(
+            path: "\(logDirectory)/reportmate.log",
+            fallbackPath: RollingLogFile.userFallbackPath(for: "reportmate.log")
+        )
+        let fileLevel: Logger.Level = verboseLevel == .debug ? .debug : .info
         LoggingSystem.bootstrap { label in
-            var handler = StreamLogHandler.standardOutput(label: label)
-            handler.logLevel = verboseLevel.logLevel
-            return handler
+            var console = StreamLogHandler.standardOutput(label: label)
+            console.logLevel = verboseLevel.logLevel
+            return MultiplexLogHandler([
+                FileLogHandler(file: logFile, level: fileLevel),
+                console,
+            ])
         }
         
         let logger = Logger(label: "reportmate.client")
@@ -201,7 +230,9 @@ struct ReportMateClient: AsyncParsableCommand {
         print("[\(timestamp)] INFO    Run Modules: \(runModules ?? "NONE")")
         
         let effectiveMode: String
-        if let module = runModule {
+        if hello {
+            effectiveMode = "Hello (identity only, no modules)"
+        } else if let module = runModule {
             effectiveMode = "Single Module: \(module)"
         } else if let modules = runModules {
             effectiveMode = "Multiple Modules: \(modules)"
@@ -328,7 +359,11 @@ struct ReportMateClient: AsyncParsableCommand {
         
         var modulesToRun: [String] = []
         
-        if let module = runModule {
+        if hello {
+            // Identity only: the envelope below is enough for the API to register the
+            // device, so it shows up seconds after install instead of after a full run.
+            print("[\(timestamp)] INFO  === HELLO CHECK-IN ===")
+        } else if let module = runModule {
             modulesToRun = [module]
             print("[\(timestamp)] INFO  === SINGLE MODULE COLLECTION ===")
         } else if let modules = runModules {
@@ -397,8 +432,8 @@ struct ReportMateClient: AsyncParsableCommand {
         let osVersion = SystemUtils.getOSVersion()
         let model = SystemUtils.getHardwareModel()
         let architecture = SystemUtils.getArchitecture()
-        let deviceName = ProcessInfo.processInfo.hostName
-        
+        let deviceName = SystemUtils.getComputerName()
+
         // Use configured device ID or generate a UUID if not set
         // API requires deviceId to be in UUID format
         let finalDeviceId: String
@@ -431,7 +466,14 @@ struct ReportMateClient: AsyncParsableCommand {
             clientVersion: AppVersion.current,
             platform: "macOS",
             collectionType: "Full",
-            enabledModules: modulesToRun
+            enabledModules: modulesToRun,
+            additional: [
+                "deviceName": deviceName,
+                "manufacturer": "Apple",
+                "model": model,
+                "osVersion": osVersion,
+                "architecture": architecture
+            ]
         )
         
         // Generate event message: "Hardware, System, Network data reported"
@@ -477,7 +519,17 @@ struct ReportMateClient: AsyncParsableCommand {
             )
             events.append(summaryEvent)
         }
-        
+
+        if hello {
+            events.append(ReportMateEvent(
+                moduleId: "collection",
+                eventType: "info",
+                message: "Device checked in",
+                timestamp: Date(),
+                stringDetails: ["collectionType": "Hello"]
+            ))
+        }
+
         // Create UnifiedDevicePayload matching Windows format for API
         let unifiedPayload = UnifiedDevicePayload(
             metadata: metadata,
@@ -513,7 +565,9 @@ struct ReportMateClient: AsyncParsableCommand {
         let cacheService = CacheService()
         let apiClient = APIClient(configuration: config)
         
-        if let payloadDict = payloadDict {
+        // A hello carries no module data, so it must not replace the last real
+        // collection that --transmit-only would resend.
+        if let payloadDict = payloadDict, !hello {
             // Cache the data
             await cacheService.setCachedData(payloadDict)
             await cacheService.setLastCollectionTimestamp(Date())
@@ -795,6 +849,12 @@ struct ReportMateClient: AsyncParsableCommand {
             return events
         }
         
+        // Newer Munki builds ship structured sessions; those events carry per-item
+        // name, version and message in the same shape the Windows client sends for Cimian.
+        if munkiData["sessions"] != nil {
+            return generateMunkiSessionEvents(from: munkiData)
+        }
+
         let errorsString = munkiData["errors"] as? String ?? ""
         let warningsString = munkiData["warnings"] as? String ?? ""
         
@@ -819,12 +879,13 @@ struct ReportMateClient: AsyncParsableCommand {
                 eventType: "success",
                 message: message,
                 timestamp: Date(),
-                stringDetails: newlyInstalledItems.count <= 5
-                    ? Dictionary(uniqueKeysWithValues: newlyInstalledItems.compactMap { item -> (String, String)? in
-                        guard let name = item["name"] else { return nil }
-                        return (name, item["version"] ?? "")
-                      })
-                    : ["count": String(newlyInstalledItems.count)]
+                // The package list is what the event is for. Runs of more than five used
+                // to send only a count, which left "13 packages installed" with nothing
+                // to expand into on the dashboard.
+                stringDetails: Dictionary(uniqueKeysWithValues: newlyInstalledItems.compactMap { item -> (String, String)? in
+                    guard let name = item["name"] else { return nil }
+                    return (name, item["version"] ?? "")
+                }).merging(["count": String(newlyInstalledItems.count)]) { current, _ in current }
             ))
         }
         
@@ -839,17 +900,24 @@ struct ReportMateClient: AsyncParsableCommand {
             } else {
                 message = "\(newlyRemovedItems.count) packages removed"
             }
+            // A removal goes out as `removed_items`, not as a flat name -> version map:
+            // Munki reports no version for a removal, and an empty value in a flat map
+            // is indistinguishable from context, so the dashboard dropped every entry
+            // and rendered "2 packages removed" with nothing under it. `action` also
+            // keeps it from being coloured and labelled as an install.
             events.append(ReportMateEvent(
                 moduleId: "managedinstalls",
                 eventType: "success",
                 message: message,
                 timestamp: Date(),
-                stringDetails: newlyRemovedItems.count <= 5
-                    ? Dictionary(uniqueKeysWithValues: newlyRemovedItems.compactMap { item -> (String, String)? in
+                details: [
+                    "action": .string("remove"),
+                    "count": .int(newlyRemovedItems.count),
+                    "removed_items": .dictArray(newlyRemovedItems.compactMap { item -> [String: String]? in
                         guard let name = item["name"] else { return nil }
-                        return (name, item["version"] ?? "")
-                      })
-                    : ["count": String(newlyRemovedItems.count)]
+                        return ["name": name, "version": item["version"] ?? ""]
+                    }),
+                ]
             ))
         }
         
@@ -881,6 +949,132 @@ struct ReportMateClient: AsyncParsableCommand {
     }
     
     /// Parse semicolon-separated message strings into array, filtering empty entries
+    /// Events from Munki's structured session reports, mirroring the Windows client's
+    /// Cimian events: one success event per action with the item list, an error event
+    /// with `failed_items`, and a warning event with `warning_items` and the nameless
+    /// `operational_warnings`. Every item carries its message so the dashboard can show it.
+    private func generateMunkiSessionEvents(from munkiData: [String: Any]) -> [ReportMateEvent] {
+        var events: [ReportMateEvent] = []
+        let sessionId = munkiData["sessionId"] as? String ?? ""
+        let runType = munkiData["runType"] as? String ?? ""
+        let duration = munkiData["durationSeconds"] as? Int ?? 0
+        let sessionEvents = munkiData["events"] as? [[String: Any]] ?? []
+        let items = munkiData["items"] as? [[String: Any]] ?? []
+        let warningItems = munkiData["warningItems"] as? [[String: Any]] ?? []
+        let errorItems = munkiData["errorItems"] as? [[String: Any]] ?? []
+
+        func pair(_ name: String, _ version: String, _ message: String? = nil) -> [String: String] {
+            var d = ["name": name, "version": version]
+            if let message, !message.isEmpty { d["message"] = message }
+            return d
+        }
+        func baseDetails(_ status: String) -> [String: EventDetailValue] {
+            [
+                "module_status": .string(status),
+                "session_id": .string(sessionId),
+                "run_type": .string(runType),
+                "duration_seconds": .int(duration),
+            ]
+        }
+        func describe(_ list: [[String: String]], verb: String) -> String {
+            if list.count == 1, let first = list.first {
+                let version = first["version"] ?? ""
+                return version.isEmpty ? "\(first["name"] ?? "Unknown") \(verb)" : "\(first["name"] ?? "Unknown") \(version) \(verb)"
+            }
+            return "\(list.count) packages \(verb)"
+        }
+
+        // Successes per action, from the install events of this session.
+        var installed: [[String: String]] = []
+        var updated: [[String: String]] = []
+        var removed: [[String: String]] = []
+        var failed: [[String: String]] = []
+        var seen = Set<String>()
+        for event in sessionEvents where (event["eventType"] as? String) == "install" {
+            let name = event["package"] as? String ?? ""
+            let version = event["version"] as? String ?? ""
+            let action = event["action"] as? String ?? ""
+            let status = event["status"] as? String ?? ""
+            guard !name.isEmpty, seen.insert("\(action)|\(name)|\(status)").inserted else { continue }
+            switch (action, status) {
+            case ("install", "completed"):
+                // Munki has no separate update action; an install event whose target
+                // version differs from what the report says was installed before is an update.
+                let wasUpdate = (event["installedVersion"] as? String).map { !$0.isEmpty && $0 != version } ?? false
+                if wasUpdate { updated.append(pair(name, version)) } else { installed.append(pair(name, version)) }
+            case ("uninstall", "completed"):
+                removed.append(pair(name, version))
+            case (_, "failed"):
+                failed.append(pair(name, version, event["error"] as? String ?? event["message"] as? String))
+            default:
+                break
+            }
+        }
+        for (list, action, verb) in [(installed, "install", "installed"), (updated, "update", "updated"), (removed, "remove", "removed")] where !list.isEmpty {
+            var details = baseDetails("success")
+            details["action"] = .string(action)
+            details["count"] = .int(list.count)
+            // Removals go under their own key so the dashboard labels them "Removed"
+            // rather than folding them in with the installs.
+            details[action == "remove" ? "removed_items" : "items"] = .dictArray(list)
+            events.append(ReportMateEvent(moduleId: "installs", eventType: "success", message: describe(list, verb: verb), timestamp: Date(), details: details))
+        }
+
+        // Errors: items that errored plus run-level errors with a name.
+        var failedNames = Set(failed.compactMap { $0["name"] })
+        for item in items where (item["currentStatus"] as? String) == "Error" {
+            let name = item["name"] as? String ?? ""
+            guard !name.isEmpty, failedNames.insert(name).inserted else { continue }
+            failed.append(pair(name, item["version"] as? String ?? "", item["lastError"] as? String))
+        }
+        var operationalErrors: [[String: String]] = []
+        for problem in errorItems {
+            let message = problem["message"] as? String ?? ""
+            if let name = problem["name"] as? String, !name.isEmpty {
+                if failedNames.insert(name).inserted { failed.append(pair(name, problem["version"] as? String ?? "", message)) }
+            } else if !message.isEmpty {
+                operationalErrors.append(["message": message])
+            }
+        }
+        if !failed.isEmpty || !operationalErrors.isEmpty {
+            var details = baseDetails("error")
+            details["count"] = .int(failed.count + operationalErrors.count)
+            if !failed.isEmpty { details["failed_items"] = .dictArray(failed) }
+            if !operationalErrors.isEmpty { details["operational_errors"] = .dictArray(operationalErrors) }
+            let message = failed.isEmpty
+                ? "\(operationalErrors.count) Munki error\(operationalErrors.count == 1 ? "" : "s")"
+                : (failed.count == 1 ? "\(failed[0]["name"] ?? "Unknown") \(failed[0]["version"] ?? "") failed to install".replacingOccurrences(of: "  ", with: " ") : "\(failed.count) failed installs")
+            events.append(ReportMateEvent(moduleId: "installs", eventType: "error", message: message, timestamp: Date(), details: details))
+        }
+
+        // Warnings: attributed ones become warning_items, the rest operational_warnings.
+        var warnings: [[String: String]] = []
+        var operationalWarnings: [[String: String]] = []
+        var warnedNames = Set<String>()
+        for problem in warningItems {
+            let message = problem["message"] as? String ?? ""
+            if let name = problem["name"] as? String, !name.isEmpty {
+                guard !failedNames.contains(name), warnedNames.insert(name).inserted else { continue }
+                warnings.append(pair(name, problem["version"] as? String ?? "", message))
+            } else if !message.isEmpty {
+                operationalWarnings.append(["message": message, "action": "", "event_type": "warning"])
+            }
+        }
+        if !warnings.isEmpty || !operationalWarnings.isEmpty {
+            var details = baseDetails("warning")
+            details["item_warning_count"] = .int(warnings.count)
+            details["operational_warning_count"] = .int(operationalWarnings.count)
+            if !warnings.isEmpty { details["warning_items"] = .dictArray(warnings) }
+            if !operationalWarnings.isEmpty { details["operational_warnings"] = .dictArray(operationalWarnings) }
+            let message = warnings.count == 1 && operationalWarnings.isEmpty
+                ? "\(warnings[0]["name"] ?? "Unknown") warning"
+                : "\(warnings.count + operationalWarnings.count) warning\(warnings.count + operationalWarnings.count == 1 ? "" : "s")"
+            events.append(ReportMateEvent(moduleId: "installs", eventType: "warning", message: message, timestamp: Date(), details: details))
+        }
+
+        return events
+    }
+
     private func parseMessagesFromString(_ input: String) -> [String] {
         guard !input.isEmpty else { return [] }
         return input
@@ -908,4 +1102,4 @@ public enum VerboseLevel: Int, Sendable {
     }
 }
 
-// Entry point handled by @main attribute
+// Entry points: Sources/Runner/main.swift and Sources/App/AppEntry.swift

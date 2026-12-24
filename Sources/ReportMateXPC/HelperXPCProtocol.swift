@@ -14,14 +14,33 @@ public let kHelperMachServiceName = "com.github.reportmate.helper"
 /// Preference domain for ReportMate system-level settings
 public let kReportMatePreferenceDomain = "com.github.reportmate"
 
-/// Path to the CLI binary inside the app bundle
+/// The app's one executable, which is also the collector
 public let kReportMateCLIPath = "/Applications/Utilities/Managed Reports Runner.app/Contents/MacOS/managedreportsrunner"
 
-/// Helper LaunchDaemon plist name (used by SMAppService)
+/// Helper LaunchDaemon plist name, in Contents/Library/LaunchDaemons (registered with SMAppService)
 public let kHelperPlistName = "com.github.reportmate.helper.plist"
 
+/// Every LaunchDaemon plist the app registers with SMAppService, in
+/// Contents/Library/LaunchDaemons. The labels match the file names.
+public let kReportMateDaemonPlistNames = [
+    "com.github.reportmate.hourly.plist",
+    "com.github.reportmate.fourhourly.plist",
+    "com.github.reportmate.daily.plist",
+    "com.github.reportmate.allmodules.plist",
+    "com.github.reportmate.installs.plist",
+    "com.github.reportmate.appusage.plist",
+    kHelperPlistName,
+]
+
+/// The authorization right an administrator must hold before the helper
+/// writes a machine setting. The GUI obtains it with the system's
+/// administrator prompt at the moment of Save; the helper only verifies it.
+public let kReportMateAdminRight = "system.privilege.admin"
+
 /// Protocol exposed by the privileged helper daemon.
-/// All methods run with root privileges.
+/// All methods run with root privileges. Every preference write and removal
+/// carries `authorization`, an AuthorizationExternalForm that must already
+/// hold `kReportMateAdminRight`; without it the helper refuses the write.
 @objc public protocol HelperXPCProtocol: Sendable {
     /// Launch the CLI binary with the given arguments.
     /// Output is streamed back via the client protocol.
@@ -31,19 +50,19 @@ public let kHelperPlistName = "com.github.reportmate.helper.plist"
     func stopCollection()
 
     /// Write a string preference at system level (kCFPreferencesAnyUser).
-    func setPreference(key: String, stringValue: String, domain: String, withReply reply: @escaping (Bool) -> Void)
+    func setPreference(key: String, stringValue: String, domain: String, authorization: Data, withReply reply: @escaping (Bool) -> Void)
 
     /// Write a boolean preference at system level.
-    func setBoolPreference(key: String, boolValue: Bool, domain: String, withReply reply: @escaping (Bool) -> Void)
+    func setBoolPreference(key: String, boolValue: Bool, domain: String, authorization: Data, withReply reply: @escaping (Bool) -> Void)
 
     /// Write an integer preference at system level.
-    func setIntPreference(key: String, intValue: Int, domain: String, withReply reply: @escaping (Bool) -> Void)
+    func setIntPreference(key: String, intValue: Int, domain: String, authorization: Data, withReply reply: @escaping (Bool) -> Void)
 
     /// Write an array preference at system level.
-    func setArrayPreference(key: String, arrayValue: [String], domain: String, withReply reply: @escaping (Bool) -> Void)
+    func setArrayPreference(key: String, arrayValue: [String], domain: String, authorization: Data, withReply reply: @escaping (Bool) -> Void)
 
     /// Remove a preference key at system level.
-    func removePreference(key: String, domain: String, withReply reply: @escaping (Bool) -> Void)
+    func removePreference(key: String, domain: String, authorization: Data, withReply reply: @escaping (Bool) -> Void)
 
     /// Return the helper's version string for version-mismatch detection.
     func getHelperVersion(withReply reply: @escaping (String) -> Void)
