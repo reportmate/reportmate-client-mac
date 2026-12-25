@@ -145,12 +145,29 @@ final class DeviceSignerTests: XCTestCase {
         let second = APIClient.signed(request, by: DeviceSigner(setting: "key", keyPath: keyPath))
         XCTAssertEqual(second.value(forHTTPHeaderField: "X-Device-Problem"), "untrusted_key_replaced")
 
-        let accepted = Result<TransmissionResponse, APIError>.success(
-            TransmissionResponse(success: true, recordsProcessed: 1, message: nil, timestamp: Date()))
-        APIClient.noteReported(request, result: accepted, keyPath: keyPath)
+        // Success that does not say the label was kept leaves it to be said again.
+        let api = #"{"success": true, "message": "stored"}"#
+        let kept = ["X-Device-Problem-Recorded": "untrusted_key_replaced"]
+        for (body, headers) in [
+            ("<html>Sign in to the network</html>", [:]),
+            ("{}", [:]),
+            ("<html>Sign in</html>", kept),
+            (api, [:]),
+            (#"{"success": false}"#, kept),
+        ] {
+            APIClient.noteReported(second, result: answer(body, headers), keyPath: keyPath)
+            XCTAssertTrue(DeviceSigner.replacementUnreported(keyPath: keyPath), "\(body) \(headers)")
+        }
+        APIClient.noteReported(request, result: answer(api, kept), keyPath: keyPath)
         XCTAssertTrue(DeviceSigner.replacementUnreported(keyPath: keyPath), "that request did not carry it")
-        APIClient.noteReported(second, result: accepted, keyPath: keyPath)
+        APIClient.noteReported(second, result: answer(api, kept), keyPath: keyPath)
         XCTAssertNil(try XCTUnwrap(DeviceSigner(setting: "key", keyPath: keyPath)).problem)
+    }
+
+    private func answer(_ body: String, _ headers: [String: String]) -> Result<TransmissionResponse, APIError> {
+        APIClient.interpret(Data(body.utf8), HTTPURLResponse(
+            url: URL(string: "https://reports.example.org/api/v1/events")!,
+            statusCode: 200, httpVersion: nil, headerFields: headers)!)
     }
 
     func testAKeyThatCannotBeReadIsKept() throws {

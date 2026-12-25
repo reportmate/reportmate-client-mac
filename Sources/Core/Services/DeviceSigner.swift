@@ -28,6 +28,8 @@ struct DeviceSigner {
 
     /// A label sent when signing did not go as set up, so the server can show it.
     static let problemHeader = "X-Device-Problem"
+    /// The server's answer that it kept the label it was sent.
+    static let recordedHeader = "X-Device-Problem-Recorded"
     static let noKey = "no_key"
     static let signingFailed = "signing_failed"
     static let replacedKey = "untrusted_key_replaced"

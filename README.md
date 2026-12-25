@@ -85,7 +85,7 @@ all modules.
 `NetworkQualityEnabled` (boolean, default `true`) runs the bandwidth test,
 `networkQuality`, with the network module. Set it to `false` to stop that traffic.
 
-`DeviceIdentity` signs each report so the server can tell which device sent it. A report that cannot be signed is still sent, labelled so the server can show it, and a key file somebody else could have planted is moved aside and replaced, which is reported until the server accepts a report saying so. A key file that cannot be read is left alone.
+`DeviceIdentity` signs each report so the server can tell which device sent it. A report that cannot be signed is still sent, labelled so the server can show it, and a key file somebody else could have planted is moved aside and replaced, which is reported until the server answers that it recorded it (a server with signing off does not). A key file that cannot be read is left alone.
 Unset or `off` (the default) adds nothing. `key` uses a key the client makes for
 itself (`/Library/Managed Reports/device-identity.key`, readable by root only).
 Any other value is the common name of a certificate issuer: the client signs with
