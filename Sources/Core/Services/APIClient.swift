@@ -149,8 +149,10 @@ public class APIClient {
         let attempts = max(1, configuration.maxRetryAttempts)
         var result: Result<TransmissionResponse, APIError> = .failure(.invalidResponse("No attempt made"))
         for attempt in 1...attempts {
-            result = await send(Self.signed(
-                request, by: signer, expected: DeviceSigner.isOn(configuration.deviceIdentity)))
+            let attempted = Self.signed(
+                request, by: signer, expected: DeviceSigner.isOn(configuration.deviceIdentity))
+            result = await send(attempted)
+            Self.noteReported(attempted, result: result, keyPath: deviceKeyPath)
             guard case .failure(let error) = result, attempt < attempts, Self.isTransient(error) else {
                 return result
             }
@@ -181,6 +183,15 @@ public class APIClient {
             signed.setValue(value, forHTTPHeaderField: header)
         }
         return signed
+    }
+
+    /// A replaced key is said until a report that said it is accepted.
+    static func noteReported(
+        _ request: URLRequest, result: Result<TransmissionResponse, APIError>, keyPath: String
+    ) {
+        guard case .success = result,
+              request.value(forHTTPHeaderField: DeviceSigner.problemHeader) == DeviceSigner.replacedKey else { return }
+        DeviceSigner.replacementReported(keyPath: keyPath)
     }
 
     /// Backoff before the next attempt: 1s, then 2s, doubling -- the same

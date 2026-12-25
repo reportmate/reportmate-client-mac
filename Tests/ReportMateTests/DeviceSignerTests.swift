@@ -21,9 +21,9 @@ final class DeviceSignerTests: XCTestCase {
             body: Data("report".utf8), serial: " abc123 ", timestamp: "1790000000",
             nonce: "00112233445566778899aabbccddeeff", server: "Reports.Example.org",
             key: Data("primary".utf8), backupKey: Data("backup".utf8), contentEncoding: "GZIP",
-            idempotencyKey: "key-1")
+            idempotencyKey: "key-1", problem: "untrusted_key_replaced")
         XCTAssertEqual(String(decoding: text, as: UTF8.self), """
-            ReportMate-Signature-v2
+            ReportMate-Signature-v3
             POST
             /api/v1/events
             845e91831319e89c4d656bdb80c278ac09a7230d61e5dfd2e1b1fbb436ac8917
@@ -35,6 +35,7 @@ final class DeviceSignerTests: XCTestCase {
             reports.example.org
             986a1b7135f4986150aa5fa0028feeaa66cdaf3ed6a00a355dd86e042f7fb494
             54d00d867758cef816bc4685f58e327b949712b07ebd17c3485f3ffc9e9f5133
+            untrusted_key_replaced
             """)
         let alone = DeviceSigner.signedText(
             body: Data(), serial: "A", timestamp: "1", nonce: "n", server: "s", key: Data())
@@ -94,7 +95,12 @@ final class DeviceSignerTests: XCTestCase {
                           headers["X-Device-Nonce"])
     }
 
-    func testAPlantedKeyFileIsReplacedAndReported() throws {
+    private var movedAside: [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
+            .filter { $0.hasPrefix("device-identity.key.rejected-") }
+    }
+
+    func testAPlantedKeyFileIsMovedAsideAndReported() throws {
         let original = try XCTUnwrap(DeviceSigner(setting: "key", keyPath: keyPath))
         XCTAssertNil(original.problem)
         let files = FileManager.default
@@ -109,7 +115,7 @@ final class DeviceSignerTests: XCTestCase {
             { try files.removeItem(atPath: self.keyPath)
               try files.createDirectory(atPath: self.keyPath + "/inside", withIntermediateDirectories: true) },
         ]
-        for plant in plants {
+        for (index, plant) in plants.enumerated() {
             try plant()
             let signer = try XCTUnwrap(DeviceSigner(setting: "key", keyPath: keyPath))
             XCTAssertNotEqual(signer.primary.value, original.primary.value)
@@ -117,8 +123,50 @@ final class DeviceSignerTests: XCTestCase {
             XCTAssertEqual(signer.headers(body: Data(), serial: "A", server: "s")["X-Device-Problem"],
                            "untrusted_key_replaced")
             XCTAssertEqual(try files.attributesOfItem(atPath: keyPath)[.posixPermissions] as? Int, 0o600)
+            XCTAssertEqual(movedAside.count, index + 1, "nothing is deleted")
+            DeviceSigner.replacementReported(keyPath: keyPath)
         }
         XCTAssertTrue(files.fileExists(atPath: elsewhere), "the link's target is left alone")
+        XCTAssertEqual(try files.attributesOfItem(atPath: elsewhere)[.posixPermissions] as? Int, 0o600)
+    }
+
+    func testAReplacedKeyIsReportedUntilAReportSayingSoIsAccepted() throws {
+        _ = try XCTUnwrap(DeviceSigner(setting: "key", keyPath: keyPath))
+        try Data("not a key".utf8).write(to: URL(fileURLWithPath: keyPath))
+        var request = URLRequest(url: URL(string: "https://reports.example.org/api/v1/events")!)
+        request.httpBody = Data("report".utf8)
+        request.setValue("ABC123", forHTTPHeaderField: "X-Device-Serial")
+
+        let first = APIClient.signed(request, by: DeviceSigner(setting: "key", keyPath: keyPath))
+        XCTAssertEqual(first.value(forHTTPHeaderField: "X-Device-Problem"), "untrusted_key_replaced")
+        APIClient.noteReported(first, result: .failure(.httpError(503, "")), keyPath: keyPath)
+
+        // A later run still says it.
+        let second = APIClient.signed(request, by: DeviceSigner(setting: "key", keyPath: keyPath))
+        XCTAssertEqual(second.value(forHTTPHeaderField: "X-Device-Problem"), "untrusted_key_replaced")
+
+        let accepted = Result<TransmissionResponse, APIError>.success(
+            TransmissionResponse(success: true, recordsProcessed: 1, message: nil, timestamp: Date()))
+        APIClient.noteReported(request, result: accepted, keyPath: keyPath)
+        XCTAssertTrue(DeviceSigner.replacementUnreported(keyPath: keyPath), "that request did not carry it")
+        APIClient.noteReported(second, result: accepted, keyPath: keyPath)
+        XCTAssertNil(try XCTUnwrap(DeviceSigner(setting: "key", keyPath: keyPath)).problem)
+    }
+
+    func testAKeyThatCannotBeReadIsKept() throws {
+        try XCTSkipIf(geteuid() == 0, "root reads any file")
+        let original = try XCTUnwrap(DeviceSigner(setting: "key", keyPath: keyPath))
+        let files = FileManager.default
+        try files.setAttributes([.posixPermissions: 0o000], ofItemAtPath: keyPath)
+
+        guard case .unreadable = DeviceSigner.readKey(at: keyPath) else { return XCTFail("not a read error") }
+        XCTAssertNil(DeviceSigner(setting: "key", keyPath: keyPath))
+        XCTAssertEqual(movedAside, [])
+        XCTAssertFalse(DeviceSigner.replacementUnreported(keyPath: keyPath))
+
+        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyPath)
+        let again = try XCTUnwrap(DeviceSigner(setting: "key", keyPath: keyPath))
+        XCTAssertEqual(again.primary.value, original.primary.value)
     }
 
     func testAReportThatCannotBeSignedSaysSo() throws {

@@ -15,7 +15,7 @@ import Security
 /// The headers and the signed text are described in the API's
 /// wiki/Device-Credentials.md.
 struct DeviceSigner {
-    static let signatureVersion = "ReportMate-Signature-v2"
+    static let signatureVersion = "ReportMate-Signature-v3"
     static let signedPath = "/api/v1/events"
     static let defaultKeyPath = "/Library/Managed Reports/device-identity.key"
 
@@ -38,7 +38,7 @@ struct DeviceSigner {
     }
 
     let primary: Key
-    /// Set when a key file somebody else could have planted was replaced.
+    /// Set while a replaced key file has not been reported to the server.
     var problem: String?
     /// The client's own key, sent beside a certificate so the server already
     /// trusts it if the certificate goes away.
@@ -57,9 +57,8 @@ struct DeviceSigner {
         let identity = (setting ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isOn(identity) else { return nil }
 
-        var replaced = false
-        let own = Self.ownKey(at: keyPath, replaced: &replaced)
-        problem = replaced ? Self.replacedKey : nil
+        let own = Self.ownKey(at: keyPath)
+        problem = Self.replacementUnreported(keyPath: keyPath) ? Self.replacedKey : nil
         var certificate: Key?
         if identity.lowercased() != "key" {
             certificate = Self.certificateKey(issuer: identity)
@@ -81,11 +80,12 @@ struct DeviceSigner {
     }
 
     /// What both keys sign. It covers the certificate or key that signs and the
-    /// second key, so neither can be swapped, added or taken away on the way, and
-    /// the other headers the server acts on.
+    /// second key, so neither can be swapped, added or taken away on the way, the
+    /// other headers the server acts on, and the problem label.
     static func signedText(
         body: Data, serial: String, timestamp: String, nonce: String, server: String,
-        key: Data, backupKey: Data? = nil, contentEncoding: String = "", idempotencyKey: String = ""
+        key: Data, backupKey: Data? = nil, contentEncoding: String = "", idempotencyKey: String = "",
+        problem: String? = nil
     ) -> Data {
         func digest(_ data: Data) -> String {
             SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -104,6 +104,7 @@ struct DeviceSigner {
             server.lowercased(),
             digest(key),
             backupKey.map(digest) ?? "none",
+            problem ?? "none",
         ].joined(separator: "\n").utf8)
     }
 
@@ -121,7 +122,7 @@ struct DeviceSigner {
             Self.signedText(
                 body: body, serial: serial, timestamp: timestamp, nonce: nonce, server: server,
                 key: primary.value, backupKey: backupKey, contentEncoding: contentEncoding,
-                idempotencyKey: idempotencyKey)
+                idempotencyKey: idempotencyKey, problem: problem)
         }
 
         // The second key signs first: the text names it only if it can.
@@ -150,32 +151,39 @@ struct DeviceSigner {
 
     // MARK: - The client's own key
 
-    /// A P-256 key in a file only this user (root, in the service) can read. Not the
-    /// Secure Enclave: a launch daemon cannot use it.
-    static func ownKey(at path: String) -> Key? {
-        var replaced = false
-        return ownKey(at: path, replaced: &replaced)
+    /// What is at the key's path.
+    enum StoredKey {
+        case key(P256.Signing.PrivateKey)
+        case missing
+        /// Not a file only this user owns and reads, so somebody else could have
+        /// made it.
+        case untrusted
+        /// Such a file, holding something that is not a key.
+        case invalid
+        /// It could not be looked at or read. It may well be the key, so it is kept.
+        case unreadable
     }
 
-    /// Anything at the path that is not a key file only this user owns and reads is
-    /// removed and a new key made, so that planting a file cannot stop the signing.
-    static func ownKey(at path: String, replaced: inout Bool) -> Key? {
-        var status = stat()
-        if lstat(path, &status) == 0, readKey(at: path) == nil, mayReplace(path) {
-            logger.warning("\(path) is not this client's key; replacing it")
-            // A file flag would keep it in place.
-            _ = lchflags(path, 0)
-            do {
-                try FileManager.default.removeItem(atPath: path)
-                replaced = true
-            } catch {
-                logger.warning("\(path) could not be removed: \(error.localizedDescription)")
-            }
+    /// A P-256 key in a file only this user (root, in the service) can read. Not the
+    /// Secure Enclave: a launch daemon cannot use it.
+    ///
+    /// A file at the path that is untrusted or not a key is moved aside and a new
+    /// key made, so that planting a file cannot stop the signing.
+    static func ownKey(at path: String) -> Key? {
+        var stored = readKey(at: path)
+        switch stored {
+        case .untrusted, .invalid:
+            if mayReplace(path), moveAside(path) { stored = readKey(at: path) }
+        case .key, .missing, .unreadable:
+            break
         }
-        if lstat(path, &status) != 0 { createKey(at: path) }
+        if case .missing = stored {
+            createKey(at: path)
+            stored = readKey(at: path)
+        }
 
-        guard let key = readKey(at: path) else {
-            logger.warning("No key at \(path): it must be a file only its owner can read, owned by this user")
+        guard case .key(let key) = stored else {
+            logger.warning("No key at \(path): it cannot be read, or is not a file only this user owns and reads")
             return nil
         }
         return Key(header: "Key", value: key.publicKey.derRepresentation) { text in
@@ -183,12 +191,75 @@ struct DeviceSigner {
         }
     }
 
-    private static func readKey(at path: String) -> P256.Signing.PrivateKey? {
+    static func readKey(at path: String) -> StoredKey {
         var status = stat()
-        guard lstat(path, &status) == 0, status.st_mode & S_IFMT == S_IFREG,
-              status.st_uid == geteuid(), status.st_mode & 0o077 == 0,
-              let raw = FileManager.default.contents(atPath: path) else { return nil }
-        return try? P256.Signing.PrivateKey(rawRepresentation: raw)
+        guard lstat(path, &status) == 0 else { return errno == ENOENT ? .missing : .unreadable }
+        guard isOwnPrivateFile(status) else { return .untrusted }
+
+        // Checked again on what was opened, which is what gets read.
+        let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { return .unreadable }
+        defer { close(descriptor) }
+        guard fstat(descriptor, &status) == 0 else { return .unreadable }
+        guard isOwnPrivateFile(status) else { return .untrusted }
+
+        var buffer = [UInt8](repeating: 0, count: 64)
+        let length = read(descriptor, &buffer, buffer.count)
+        guard length >= 0 else { return .unreadable }
+        guard let key = try? P256.Signing.PrivateKey(rawRepresentation: Data(buffer.prefix(length))) else {
+            return .invalid
+        }
+        return .key(key)
+    }
+
+    private static func isOwnPrivateFile(_ status: stat) -> Bool {
+        status.st_mode & S_IFMT == S_IFREG && status.st_uid == geteuid() && status.st_mode & 0o077 == 0
+    }
+
+    // MARK: - Telling the server a key was replaced
+
+    private static func marker(_ keyPath: String) -> String { keyPath + ".replaced" }
+
+    /// Whether a key was replaced and no accepted report has said so yet.
+    static func replacementUnreported(keyPath: String) -> Bool {
+        var status = stat()
+        return lstat(marker(keyPath), &status) == 0
+    }
+
+    /// Call only after the server accepted a report that carried the label.
+    static func replacementReported(keyPath: String) {
+        do {
+            try FileManager.default.removeItem(atPath: marker(keyPath))
+        } catch {
+            logger.warning("\(marker(keyPath)) could not be removed: \(error.localizedDescription)")
+        }
+    }
+
+    /// The marker is written first, so the file is never gone without it.
+    private static func moveAside(_ path: String) -> Bool {
+        let descriptor = open(marker(path), O_WRONLY | O_CREAT | O_NOFOLLOW, 0o600)
+        if descriptor >= 0 { close(descriptor) }
+        guard replacementUnreported(keyPath: path) else {
+            logger.warning("\(path) is not this client's key, and \(marker(path)) cannot be written; leaving it")
+            return false
+        }
+
+        let aside = "\(path).rejected-\(UUID().uuidString)"
+        logger.warning("\(path) is not this client's key; moving it to \(aside)")
+        // A file flag would keep it in place.
+        _ = lchflags(path, 0)
+        guard rename(path, aside) == 0 else {
+            logger.warning("\(path) could not be moved: \(String(cString: strerror(errno)))")
+            return false
+        }
+        // It may be the key, made readable to others. Only a file that is this
+        // user's alone: a hard link would change somebody else's file.
+        var status = stat()
+        if lstat(aside, &status) == 0, status.st_mode & S_IFMT == S_IFREG, status.st_uid == geteuid(),
+           status.st_nlink == 1 {
+            _ = chmod(aside, 0o400)
+        }
+        return true
     }
 
     /// Root, or the owner of the folder. Anybody else running the client by hand
