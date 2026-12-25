@@ -19,17 +19,49 @@ final class DeviceSignerTests: XCTestCase {
     func testSignedTextMatchesTheServer() {
         let text = DeviceSigner.signedText(
             body: Data("report".utf8), serial: " abc123 ", timestamp: "1790000000",
-            nonce: "00112233445566778899aabbccddeeff", server: "Reports.Example.org")
+            nonce: "00112233445566778899aabbccddeeff", server: "Reports.Example.org",
+            key: Data("primary".utf8), backupKey: Data("backup".utf8), contentEncoding: "GZIP",
+            idempotencyKey: "key-1")
         XCTAssertEqual(String(decoding: text, as: UTF8.self), """
-            ReportMate-Signature-v1
+            ReportMate-Signature-v2
             POST
             /api/v1/events
             845e91831319e89c4d656bdb80c278ac09a7230d61e5dfd2e1b1fbb436ac8917
+            gzip
+            key-1
             ABC123
             1790000000
             00112233445566778899aabbccddeeff
             reports.example.org
+            986a1b7135f4986150aa5fa0028feeaa66cdaf3ed6a00a355dd86e042f7fb494
+            54d00d867758cef816bc4685f58e327b949712b07ebd17c3485f3ffc9e9f5133
             """)
+        let alone = DeviceSigner.signedText(
+            body: Data(), serial: "A", timestamp: "1", nonce: "n", server: "s", key: Data())
+        XCTAssertTrue(String(decoding: alone, as: UTF8.self).hasSuffix("\nnone"))
+        XCTAssertTrue(String(decoding: alone, as: UTF8.self).contains("\nidentity\n\n"))
+    }
+
+    func testTheSecondKeyIsNamedOnlyWhenItSigns() throws {
+        let own = try XCTUnwrap(DeviceSigner.ownKey(at: keyPath))
+        let private_ = P256.Signing.PrivateKey()
+        let first = DeviceSigner.Key(header: "Certificate", value: Data("certificate".utf8)) {
+            try? private_.signature(for: $0).derRepresentation
+        }
+        let mute = DeviceSigner.Key(header: "Key", value: own.value) { _ in nil }
+        for (backup, named) in [(own, true), (mute, false)] {
+            let body = Data("report".utf8)
+            let headers = DeviceSigner(primary: first, backup: backup).headers(
+                body: body, serial: "ABC123", server: "s", contentEncoding: "gzip", idempotencyKey: "k")
+            XCTAssertEqual(headers["X-Device-Backup-Key"] != nil, named)
+            let text = DeviceSigner.signedText(
+                body: body, serial: "ABC123", timestamp: try XCTUnwrap(headers["X-Device-Timestamp"]),
+                nonce: try XCTUnwrap(headers["X-Device-Nonce"]), server: "s", key: first.value,
+                backupKey: named ? own.value : nil, contentEncoding: "gzip", idempotencyKey: "k")
+            let signature = try P256.Signing.ECDSASignature(
+                derRepresentation: XCTUnwrap(Data(base64Encoded: XCTUnwrap(headers["X-Device-Signature"]))))
+            XCTAssertTrue(private_.publicKey.isValidSignature(signature, for: text))
+        }
     }
 
     func testOffByDefault() {
@@ -52,7 +84,8 @@ final class DeviceSignerTests: XCTestCase {
             derRepresentation: XCTUnwrap(Data(base64Encoded: XCTUnwrap(headers["X-Device-Signature"]))))
         let text = DeviceSigner.signedText(
             body: body, serial: "ABC123", timestamp: try XCTUnwrap(headers["X-Device-Timestamp"]),
-            nonce: try XCTUnwrap(headers["X-Device-Nonce"]), server: "reports.example.org")
+            nonce: try XCTUnwrap(headers["X-Device-Nonce"]), server: "reports.example.org",
+            key: signer.primary.value)
         XCTAssertTrue(publicKey.isValidSignature(signature, for: text))
 
         let again = try XCTUnwrap(DeviceSigner(setting: "key", keyPath: keyPath))

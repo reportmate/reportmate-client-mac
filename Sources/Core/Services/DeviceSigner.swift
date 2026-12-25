@@ -15,7 +15,7 @@ import Security
 /// The headers and the signed text are described in the API's
 /// wiki/Device-Credentials.md.
 struct DeviceSigner {
-    static let signatureVersion = "ReportMate-Signature-v1"
+    static let signatureVersion = "ReportMate-Signature-v2"
     static let signedPath = "/api/v1/events"
     static let defaultKeyPath = "/Library/Managed Reports/device-identity.key"
 
@@ -32,6 +32,11 @@ struct DeviceSigner {
     let backup: Key?
 
     private static let logger = Logger(label: "reportmate.identity")
+
+    init(primary: Key, backup: Key?) {
+        self.primary = primary
+        self.backup = backup
+    }
 
     /// nil when signing is off, or no key can be used (an unsigned report is still sent).
     init?(setting: String?, keyPath: String = DeviceSigner.defaultKeyPath) {
@@ -59,30 +64,56 @@ struct DeviceSigner {
         }
     }
 
-    static func signedText(body: Data, serial: String, timestamp: String, nonce: String, server: String) -> Data {
-        let digest = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+    /// What both keys sign. It covers the certificate or key that signs and the
+    /// second key, so neither can be swapped, added or taken away on the way, and
+    /// the other headers the server acts on.
+    static func signedText(
+        body: Data, serial: String, timestamp: String, nonce: String, server: String,
+        key: Data, backupKey: Data? = nil, contentEncoding: String = "", idempotencyKey: String = ""
+    ) -> Data {
+        func digest(_ data: Data) -> String {
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        let encoding = contentEncoding.trimmingCharacters(in: .whitespaces).lowercased()
         return Data([
             signatureVersion,
             "POST",
             signedPath,
-            digest,
+            digest(body),
+            encoding.isEmpty ? "identity" : encoding,
+            idempotencyKey.trimmingCharacters(in: .whitespaces),
             serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
             timestamp,
             nonce,
             server.lowercased(),
+            digest(key),
+            backupKey.map(digest) ?? "none",
         ].joined(separator: "\n").utf8)
     }
 
     /// The headers for one attempt at sending `body`, which must be the bytes that
     /// go on the wire. Each call has its own time and nonce, since the server
     /// accepts a signature once.
-    func headers(body: Data, serial: String, server: String, now: Date = Date()) -> [String: String] {
+    func headers(
+        body: Data, serial: String, server: String, contentEncoding: String = "",
+        idempotencyKey: String = "", now: Date = Date()
+    ) -> [String: String] {
         let timestamp = String(Int(now.timeIntervalSince1970))
         var generator = SystemRandomNumberGenerator()
         let nonce = (0..<16).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max, using: &generator)) }.joined()
-        let text = Self.signedText(body: body, serial: serial, timestamp: timestamp, nonce: nonce, server: server)
+        func text(backupKey: Data?) -> Data {
+            Self.signedText(
+                body: body, serial: serial, timestamp: timestamp, nonce: nonce, server: server,
+                key: primary.value, backupKey: backupKey, contentEncoding: contentEncoding,
+                idempotencyKey: idempotencyKey)
+        }
 
-        guard let signature = primary.sign(text) else {
+        // The second key signs first: the text names it only if it can.
+        var signed = text(backupKey: backup?.value)
+        let second = backup?.sign(signed)
+        if backup != nil, second == nil { signed = text(backupKey: nil) }
+
+        guard let signature = primary.sign(signed) else {
             Self.logger.warning("Signing failed; the report is sent unsigned")
             return [:]
         }
@@ -93,8 +124,8 @@ struct DeviceSigner {
             "X-Device-\(primary.header)": primary.value.base64EncodedString(),
             "X-Device-Signature": signature.base64EncodedString(),
         ]
-        if let backup, let second = backup.sign(text) {
-            headers["X-Device-Backup-\(backup.header)"] = backup.value.base64EncodedString()
+        if let backup, let second {
+            headers["X-Device-Backup-Key"] = backup.value.base64EncodedString()
             headers["X-Device-Backup-Signature"] = second.base64EncodedString()
         }
         return headers

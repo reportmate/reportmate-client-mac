@@ -167,7 +167,11 @@ public class APIClient {
               let serial = request.value(forHTTPHeaderField: "X-Device-Serial"),
               let server = request.url?.host else { return request }
         var signed = request
-        for (header, value) in signer.headers(body: body, serial: serial, server: server) {
+        let headers = signer.headers(
+            body: body, serial: serial, server: server,
+            contentEncoding: request.value(forHTTPHeaderField: "Content-Encoding") ?? "",
+            idempotencyKey: request.value(forHTTPHeaderField: "Idempotency-Key") ?? "")
+        for (header, value) in headers {
             signed.setValue(value, forHTTPHeaderField: header)
         }
         return signed
