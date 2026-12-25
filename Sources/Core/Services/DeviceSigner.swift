@@ -26,7 +26,20 @@ struct DeviceSigner {
         let sign: (Data) -> Data?
     }
 
+    /// A label sent when signing did not go as set up, so the server can show it.
+    static let problemHeader = "X-Device-Problem"
+    static let noKey = "no_key"
+    static let signingFailed = "signing_failed"
+    static let replacedKey = "untrusted_key_replaced"
+
+    static func isOn(_ setting: String?) -> Bool {
+        let identity = (setting ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return !identity.isEmpty && identity.lowercased() != "off"
+    }
+
     let primary: Key
+    /// Set when a key file somebody else could have planted was replaced.
+    var problem: String?
     /// The client's own key, sent beside a certificate so the server already
     /// trusts it if the certificate goes away.
     let backup: Key?
@@ -38,12 +51,15 @@ struct DeviceSigner {
         self.backup = backup
     }
 
-    /// nil when signing is off, or no key can be used (an unsigned report is still sent).
+    /// nil when signing is off, or no key can be used. An unsigned report is then
+    /// still sent; with signing on it carries the no_key label.
     init?(setting: String?, keyPath: String = DeviceSigner.defaultKeyPath) {
         let identity = (setting ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !identity.isEmpty, identity.lowercased() != "off" else { return nil }
+        guard Self.isOn(identity) else { return nil }
 
-        let own = Self.ownKey(at: keyPath)
+        var replaced = false
+        let own = Self.ownKey(at: keyPath, replaced: &replaced)
+        problem = replaced ? Self.replacedKey : nil
         var certificate: Key?
         if identity.lowercased() != "key" {
             certificate = Self.certificateKey(issuer: identity)
@@ -115,7 +131,7 @@ struct DeviceSigner {
 
         guard let signature = primary.sign(signed) else {
             Self.logger.warning("Signing failed; the report is sent unsigned")
-            return [:]
+            return [Self.problemHeader: Self.signingFailed]
         }
         var headers = [
             "X-Device-Timestamp": timestamp,
@@ -128,6 +144,7 @@ struct DeviceSigner {
             headers["X-Device-Backup-Key"] = backup.value.base64EncodedString()
             headers["X-Device-Backup-Signature"] = second.base64EncodedString()
         }
+        if let problem { headers[Self.problemHeader] = problem }
         return headers
     }
 
@@ -136,22 +153,50 @@ struct DeviceSigner {
     /// A P-256 key in a file only this user (root, in the service) can read. Not the
     /// Secure Enclave: a launch daemon cannot use it.
     static func ownKey(at path: String) -> Key? {
-        if !FileManager.default.fileExists(atPath: path) { createKey(at: path) }
+        var replaced = false
+        return ownKey(at: path, replaced: &replaced)
+    }
 
+    /// Anything at the path that is not a key file only this user owns and reads is
+    /// removed and a new key made, so that planting a file cannot stop the signing.
+    static func ownKey(at path: String, replaced: inout Bool) -> Key? {
         var status = stat()
-        guard lstat(path, &status) == 0 else { return nil }
-        guard status.st_mode & S_IFMT == S_IFREG, status.st_uid == geteuid(), status.st_mode & 0o077 == 0 else {
-            logger.warning("Ignoring \(path): it must be a file only its owner can read, owned by this user")
-            return nil
+        if lstat(path, &status) == 0, readKey(at: path) == nil, mayReplace(path) {
+            logger.warning("\(path) is not this client's key; replacing it")
+            // A file flag would keep it in place.
+            _ = lchflags(path, 0)
+            do {
+                try FileManager.default.removeItem(atPath: path)
+                replaced = true
+            } catch {
+                logger.warning("\(path) could not be removed: \(error.localizedDescription)")
+            }
         }
-        guard let raw = FileManager.default.contents(atPath: path),
-              let key = try? P256.Signing.PrivateKey(rawRepresentation: raw) else {
-            logger.warning("Ignoring \(path): it does not hold a key")
+        if lstat(path, &status) != 0 { createKey(at: path) }
+
+        guard let key = readKey(at: path) else {
+            logger.warning("No key at \(path): it must be a file only its owner can read, owned by this user")
             return nil
         }
         return Key(header: "Key", value: key.publicKey.derRepresentation) { text in
             try? key.signature(for: text).derRepresentation
         }
+    }
+
+    private static func readKey(at path: String) -> P256.Signing.PrivateKey? {
+        var status = stat()
+        guard lstat(path, &status) == 0, status.st_mode & S_IFMT == S_IFREG,
+              status.st_uid == geteuid(), status.st_mode & 0o077 == 0,
+              let raw = FileManager.default.contents(atPath: path) else { return nil }
+        return try? P256.Signing.PrivateKey(rawRepresentation: raw)
+    }
+
+    /// Root, or the owner of the folder. Anybody else running the client by hand
+    /// must not remove the service's key.
+    private static func mayReplace(_ path: String) -> Bool {
+        if geteuid() == 0 { return true }
+        var status = stat()
+        return stat((path as NSString).deletingLastPathComponent, &status) == 0 && status.st_uid == geteuid()
     }
 
     /// Written to a private temporary file and then linked into place, so a half

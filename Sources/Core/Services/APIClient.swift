@@ -149,7 +149,8 @@ public class APIClient {
         let attempts = max(1, configuration.maxRetryAttempts)
         var result: Result<TransmissionResponse, APIError> = .failure(.invalidResponse("No attempt made"))
         for attempt in 1...attempts {
-            result = await send(Self.signed(request, by: signer))
+            result = await send(Self.signed(
+                request, by: signer, expected: DeviceSigner.isOn(configuration.deviceIdentity)))
             guard case .failure(let error) = result, attempt < attempts, Self.isTransient(error) else {
                 return result
             }
@@ -161,12 +162,17 @@ public class APIClient {
     }
 
     /// The request with a fresh signature; unchanged when signing is off or the
-    /// report has no serial number to sign for.
-    static func signed(_ request: URLRequest, by signer: DeviceSigner?) -> URLRequest {
-        guard let signer, let body = request.httpBody,
+    /// report has no serial number to sign for. With signing on and no key to use,
+    /// it is labelled so the server can show it.
+    static func signed(_ request: URLRequest, by signer: DeviceSigner?, expected: Bool = false) -> URLRequest {
+        var signed = request
+        guard let signer else {
+            if expected { signed.setValue(DeviceSigner.noKey, forHTTPHeaderField: DeviceSigner.problemHeader) }
+            return signed
+        }
+        guard let body = request.httpBody,
               let serial = request.value(forHTTPHeaderField: "X-Device-Serial"),
               let server = request.url?.host else { return request }
-        var signed = request
         let headers = signer.headers(
             body: body, serial: serial, server: server,
             contentEncoding: request.value(forHTTPHeaderField: "Content-Encoding") ?? "",

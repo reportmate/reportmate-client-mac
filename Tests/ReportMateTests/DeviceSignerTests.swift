@@ -94,17 +94,46 @@ final class DeviceSignerTests: XCTestCase {
                           headers["X-Device-Nonce"])
     }
 
-    func testAKeyOthersCanReadIsNotUsed() throws {
-        _ = DeviceSigner(setting: "key", keyPath: keyPath)
-        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: keyPath)
-        XCTAssertNil(DeviceSigner(setting: "key", keyPath: keyPath))
+    func testAPlantedKeyFileIsReplacedAndReported() throws {
+        let original = try XCTUnwrap(DeviceSigner(setting: "key", keyPath: keyPath))
+        XCTAssertNil(original.problem)
+        let files = FileManager.default
+        let elsewhere = directory.appendingPathComponent("elsewhere.key").path
+        try files.copyItem(atPath: keyPath, toPath: elsewhere)
+
+        let plants: [() throws -> Void] = [
+            { try files.setAttributes([.posixPermissions: 0o644], ofItemAtPath: self.keyPath) },
+            { try files.removeItem(atPath: self.keyPath)
+              try files.createSymbolicLink(atPath: self.keyPath, withDestinationPath: elsewhere) },
+            { try Data("not a key".utf8).write(to: URL(fileURLWithPath: self.keyPath)) },
+            { try files.removeItem(atPath: self.keyPath)
+              try files.createDirectory(atPath: self.keyPath + "/inside", withIntermediateDirectories: true) },
+        ]
+        for plant in plants {
+            try plant()
+            let signer = try XCTUnwrap(DeviceSigner(setting: "key", keyPath: keyPath))
+            XCTAssertNotEqual(signer.primary.value, original.primary.value)
+            XCTAssertEqual(signer.problem, DeviceSigner.replacedKey)
+            XCTAssertEqual(signer.headers(body: Data(), serial: "A", server: "s")["X-Device-Problem"],
+                           "untrusted_key_replaced")
+            XCTAssertEqual(try files.attributesOfItem(atPath: keyPath)[.posixPermissions] as? Int, 0o600)
+        }
+        XCTAssertTrue(files.fileExists(atPath: elsewhere), "the link's target is left alone")
     }
 
-    func testASymbolicLinkIsNotUsed() throws {
-        _ = DeviceSigner(setting: "key", keyPath: keyPath)
-        let link = directory.appendingPathComponent("link.key").path
-        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: keyPath)
-        XCTAssertNil(DeviceSigner(setting: "key", keyPath: link))
+    func testAReportThatCannotBeSignedSaysSo() throws {
+        var request = URLRequest(url: URL(string: "https://reports.example.org/api/v1/events")!)
+        request.httpBody = Data("report".utf8)
+        request.setValue("ABC123", forHTTPHeaderField: "X-Device-Serial")
+        XCTAssertEqual(APIClient.signed(request, by: nil, expected: true).value(forHTTPHeaderField: "X-Device-Problem"),
+                       "no_key")
+        XCTAssertNil(APIClient.signed(request, by: nil).value(forHTTPHeaderField: "X-Device-Problem"))
+        XCTAssertFalse(DeviceSigner.isOn(" off "))
+        XCTAssertTrue(DeviceSigner.isOn("key"))
+
+        let mute = DeviceSigner.Key(header: "Key", value: Data("key".utf8)) { _ in nil }
+        XCTAssertEqual(DeviceSigner(primary: mute, backup: nil).headers(body: Data(), serial: "A", server: "s"),
+                       ["X-Device-Problem": "signing_failed"])
     }
 
     func testAMissingCertificateFallsBackToTheOwnKey() throws {
