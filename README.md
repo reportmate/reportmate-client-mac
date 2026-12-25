@@ -24,13 +24,17 @@ Development guide: [wiki](wiki/README.md). User documentation is in the
 
 Requirements: macOS 14 or later on Apple silicon.
 
-Releases publish an **unsigned** `ReportMate-<version>.pkg`. Sign and notarize
-it with your own Developer ID before deploying it to managed Macs; the release
-notes on each release show the `codesign`, `productsign` and `notarytool`
-commands.
+Each release publishes two packages, each with its SHA-256:
+
+- `ReportMate-<version>-signed.pkg` is signed with a Developer ID, notarized and
+  stapled. Install this one.
+- `ReportMate-<version>.pkg` is unsigned, for pipelines that sign and notarize
+  with their own Developer ID.
+
+Releases up to `2026.12.09.1604` carry only the unsigned package.
 
 ```bash
-sudo installer -pkg ReportMate-<version>.pkg -target /
+sudo installer -pkg ReportMate-<version>-signed.pkg -target /
 ```
 
 The postinstall:
@@ -217,7 +221,7 @@ lists the flags.
 CI runs on pushes and pull requests to `main` that touch sources, tests,
 `Package.swift`, `build.sh` or the CI workflow: it compiles the release
 configuration, compiles the app icon and runs `swift test`. The release workflow
-builds the unsigned pkg and publishes it with its SHA-256, on a `v*`,
+publishes the unsigned pkg and a signed, notarized one, each with its SHA-256, on a `v*`,
 `pilot-v*` or `YYYY.MM.DD.HHMM` tag or a manual run.
 
 ## License

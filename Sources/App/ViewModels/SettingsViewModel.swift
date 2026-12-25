@@ -102,6 +102,9 @@ final class SettingsViewModel {
 
     var enabledModules: Set<String> = []
 
+    /// What the runner is using now, without unsaved edits.
+    var savedEnabledModules: Set<String> { saved.enabledModules }
+
     // MARK: - Save Status
 
     private(set) var saveStatus: SaveStatus = .idle
