@@ -77,7 +77,7 @@ public class ConfigurationManager {
         "OsqueryPath", "OsqueryExtensionPath", "ExtensionEnabled",
         "NetworkQualityEnabled", "Timeout", "CompressPayload", "MaxRetryAttempts",
         "QueryTimeoutSeconds", "ExtensionQueryTimeoutSeconds", "ModuleTimeoutSeconds",
-        "StorageMode",
+        "StorageMode", "DeviceIdentity",
     ]
 
     private static func loadConfiguration(overrides: [String: Any] = [:]) throws -> ReportMateConfiguration {
@@ -219,6 +219,9 @@ public struct ReportMateConfiguration {
     /// Sent alongside the passphrase; the API falls through to the passphrase if the
     /// key is absent or invalid, so this is safe to roll out incrementally.
     public var apiKey: String?
+    /// How reports are signed: off (nil), "key", or a certificate issuer's common
+    /// name (see DeviceSigner). From the system plist or a configuration profile.
+    public var deviceIdentity: String?
     public var collectionInterval: Int = 3600 // 1 hour default
     public var logLevel: String = "info"
     public var enabledModules: [String] = [
@@ -289,6 +292,7 @@ public struct ReportMateConfiguration {
         if let deviceId = other["DeviceId"] as? String { self.deviceId = deviceId }
         if let passphrase = other["Passphrase"] as? String { self.passphrase = passphrase }
         if let apiKey = other["ApiKey"] as? String { self.apiKey = apiKey }
+        if let deviceIdentity = other["DeviceIdentity"] as? String { self.deviceIdentity = deviceIdentity }
         if let interval = other["CollectionInterval"] as? Int { self.collectionInterval = interval }
         if let logLevel = other["LogLevel"] as? String { self.logLevel = logLevel }
         if let modules = other["EnabledModules"] as? [String] { self.enabledModules = modules }

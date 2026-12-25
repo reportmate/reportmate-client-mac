@@ -1,0 +1,215 @@
+import CryptoKit
+import Foundation
+import Logging
+import Security
+
+/// Signs each report with a key only this device holds, so the server can tell
+/// which device sent it. Off unless the DeviceIdentity setting says otherwise:
+///
+///   off (default)   nothing is added to the report
+///   key             a key the client makes for itself and keeps readable by root only
+///   <issuer name>   the certificate identity in the keychain issued by a CA of that
+///                   common name, falling back to the client's own key when there is
+///                   none or it cannot be used
+///
+/// The headers and the signed text are described in the API's
+/// wiki/Device-Credentials.md.
+struct DeviceSigner {
+    static let signatureVersion = "ReportMate-Signature-v1"
+    static let signedPath = "/api/v1/events"
+    static let defaultKeyPath = "/Library/Managed Reports/device-identity.key"
+
+    /// One way of signing: a certificate, or a bare public key.
+    struct Key {
+        let header: String  // "Certificate" or "Key"
+        let value: Data     // DER
+        let sign: (Data) -> Data?
+    }
+
+    let primary: Key
+    /// The client's own key, sent beside a certificate so the server already
+    /// trusts it if the certificate goes away.
+    let backup: Key?
+
+    private static let logger = Logger(label: "reportmate.identity")
+
+    /// nil when signing is off, or no key can be used (an unsigned report is still sent).
+    init?(setting: String?, keyPath: String = DeviceSigner.defaultKeyPath) {
+        let identity = (setting ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !identity.isEmpty, identity.lowercased() != "off" else { return nil }
+
+        let own = Self.ownKey(at: keyPath)
+        var certificate: Key?
+        if identity.lowercased() != "key" {
+            certificate = Self.certificateKey(issuer: identity)
+            if certificate == nil {
+                Self.logger.warning("No usable certificate from issuer '\(identity)'; signing with the client's own key")
+            }
+        }
+
+        if let certificate {
+            primary = certificate
+            backup = own
+        } else if let own {
+            primary = own
+            backup = nil
+        } else {
+            Self.logger.warning("No key could be used; the report will be sent unsigned")
+            return nil
+        }
+    }
+
+    static func signedText(body: Data, serial: String, timestamp: String, nonce: String, server: String) -> Data {
+        let digest = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+        return Data([
+            signatureVersion,
+            "POST",
+            signedPath,
+            digest,
+            serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+            timestamp,
+            nonce,
+            server.lowercased(),
+        ].joined(separator: "\n").utf8)
+    }
+
+    /// The headers for one attempt at sending `body`, which must be the bytes that
+    /// go on the wire. Each call has its own time and nonce, since the server
+    /// accepts a signature once.
+    func headers(body: Data, serial: String, server: String, now: Date = Date()) -> [String: String] {
+        let timestamp = String(Int(now.timeIntervalSince1970))
+        var generator = SystemRandomNumberGenerator()
+        let nonce = (0..<16).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max, using: &generator)) }.joined()
+        let text = Self.signedText(body: body, serial: serial, timestamp: timestamp, nonce: nonce, server: server)
+
+        guard let signature = primary.sign(text) else {
+            Self.logger.warning("Signing failed; the report is sent unsigned")
+            return [:]
+        }
+        var headers = [
+            "X-Device-Timestamp": timestamp,
+            "X-Device-Nonce": nonce,
+            "X-Device-Server": server.lowercased(),
+            "X-Device-\(primary.header)": primary.value.base64EncodedString(),
+            "X-Device-Signature": signature.base64EncodedString(),
+        ]
+        if let backup, let second = backup.sign(text) {
+            headers["X-Device-Backup-\(backup.header)"] = backup.value.base64EncodedString()
+            headers["X-Device-Backup-Signature"] = second.base64EncodedString()
+        }
+        return headers
+    }
+
+    // MARK: - The client's own key
+
+    /// A P-256 key in a file only this user (root, in the service) can read. Not the
+    /// Secure Enclave: a launch daemon cannot use it.
+    static func ownKey(at path: String) -> Key? {
+        if !FileManager.default.fileExists(atPath: path) { createKey(at: path) }
+
+        var status = stat()
+        guard lstat(path, &status) == 0 else { return nil }
+        guard status.st_mode & S_IFMT == S_IFREG, status.st_uid == geteuid(), status.st_mode & 0o077 == 0 else {
+            logger.warning("Ignoring \(path): it must be a file only its owner can read, owned by this user")
+            return nil
+        }
+        guard let raw = FileManager.default.contents(atPath: path),
+              let key = try? P256.Signing.PrivateKey(rawRepresentation: raw) else {
+            logger.warning("Ignoring \(path): it does not hold a key")
+            return nil
+        }
+        return Key(header: "Key", value: key.publicKey.derRepresentation) { text in
+            try? key.signature(for: text).derRepresentation
+        }
+    }
+
+    /// Written to a private temporary file and then linked into place, so a half
+    /// written or already existing key is never replaced.
+    private static func createKey(at path: String) {
+        let directory = (path as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+
+        let temporary = "\(path).\(UUID().uuidString)"
+        let descriptor = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { return }
+        defer { unlink(temporary) }
+
+        let raw = P256.Signing.PrivateKey().rawRepresentation
+        let written = raw.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
+        fsync(descriptor)
+        close(descriptor)
+        if written == raw.count { _ = link(temporary, path) }
+    }
+
+    // MARK: - A certificate identity from the keychain
+
+    /// The newest valid identity from the named issuer that signs without asking
+    /// anybody. A key that would show a prompt is treated as unusable.
+    static func certificateKey(issuer: String) -> Key? {
+        // The keychains are file based (System keychain), where only this call
+        // stops macOS from asking the user.
+        var wasAllowed: DarwinBoolean = true
+        SecKeychainGetUserInteractionAllowed(&wasAllowed)
+        SecKeychainSetUserInteractionAllowed(false)
+        defer { SecKeychainSetUserInteractionAllowed(wasAllowed.boolValue) }
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassIdentity,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnRef as String: true,
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let identities = result as? [SecIdentity] else { return nil }
+
+        let now = Date().timeIntervalSinceReferenceDate
+        var candidates: [(notBefore: Double, identity: SecIdentity, certificate: SecCertificate)] = []
+        for identity in identities {
+            var found: SecCertificate?
+            guard SecIdentityCopyCertificate(identity, &found) == errSecSuccess, let certificate = found,
+                  let fields = certificateFields(certificate),
+                  fields.issuer.caseInsensitiveCompare(issuer) == .orderedSame,
+                  fields.notBefore <= now, now <= fields.notAfter else { continue }
+            candidates.append((fields.notBefore, identity, certificate))
+        }
+
+        for candidate in candidates.sorted(by: { $0.notBefore > $1.notBefore }) {
+            var found: SecKey?
+            guard SecIdentityCopyPrivateKey(candidate.identity, &found) == errSecSuccess, let privateKey = found,
+                  let attributes = SecKeyCopyAttributes(privateKey) as? [String: Any] else { continue }
+            let isRSA = (attributes[kSecAttrKeyType as String] as? String) == (kSecAttrKeyTypeRSA as String)
+            let algorithm: SecKeyAlgorithm = isRSA
+                ? .rsaSignatureMessagePKCS1v15SHA256
+                : .ecdsaSignatureMessageX962SHA256
+            let sign: (Data) -> Data? = { text in
+                var allowed: DarwinBoolean = true
+                SecKeychainGetUserInteractionAllowed(&allowed)
+                SecKeychainSetUserInteractionAllowed(false)
+                defer { SecKeychainSetUserInteractionAllowed(allowed.boolValue) }
+                return SecKeyCreateSignature(privateKey, algorithm, text as CFData, nil) as Data?
+            }
+            // Prove it can be used before offering it.
+            guard sign(Data("ReportMate".utf8)) != nil else {
+                logger.warning("A certificate from '\(issuer)' is present but its key cannot be used")
+                continue
+            }
+            return Key(header: "Certificate", value: SecCertificateCopyData(candidate.certificate) as Data, sign: sign)
+        }
+        return nil
+    }
+
+    private static func certificateFields(_ certificate: SecCertificate)
+        -> (issuer: String, notBefore: Double, notAfter: Double)? {
+        let wanted = [kSecOIDX509V1IssuerName, kSecOIDX509V1ValidityNotBefore, kSecOIDX509V1ValidityNotAfter]
+        guard let values = SecCertificateCopyValues(certificate, wanted as CFArray, nil) as? [String: Any],
+              let name = (values[kSecOIDX509V1IssuerName as String] as? [String: Any])?[kSecPropertyKeyValue as String]
+                as? [[String: Any]],
+              let notBefore = (values[kSecOIDX509V1ValidityNotBefore as String] as? [String: Any])?[kSecPropertyKeyValue as String]
+                as? Double,
+              let notAfter = (values[kSecOIDX509V1ValidityNotAfter as String] as? [String: Any])?[kSecPropertyKeyValue as String]
+                as? Double,
+              let issuer = name.first(where: { ($0[kSecPropertyKeyLabel as String] as? String) == "2.5.4.3" })?[kSecPropertyKeyValue as String]
+                as? String else { return nil }
+        return (issuer, notBefore, notAfter)
+    }
+}

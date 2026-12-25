@@ -7,6 +7,8 @@ public class APIClient {
     private let configuration: ReportMateConfiguration
     private let session = URLSession.shared
     private let logger = Logger(label: "reportmate.api")
+    /// Where the client's own signing key is kept; tests point it elsewhere.
+    var deviceKeyPath = DeviceSigner.defaultKeyPath
     
     public init(configuration: ReportMateConfiguration) {
         self.configuration = configuration
@@ -141,10 +143,13 @@ public class APIClient {
         // first attempt landed and only its response was lost. Failures the
         // server would repeat -- a bad passphrase, a body it cannot parse -- are
         // returned at once, since sending them again changes nothing.
+        // Signed afresh on every attempt, over the body exactly as it is sent.
+        let signer = DeviceSigner(setting: configuration.deviceIdentity, keyPath: deviceKeyPath)
+
         let attempts = max(1, configuration.maxRetryAttempts)
         var result: Result<TransmissionResponse, APIError> = .failure(.invalidResponse("No attempt made"))
         for attempt in 1...attempts {
-            result = await send(request)
+            result = await send(Self.signed(request, by: signer))
             guard case .failure(let error) = result, attempt < attempts, Self.isTransient(error) else {
                 return result
             }
@@ -153,6 +158,19 @@ public class APIClient {
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
         }
         return result
+    }
+
+    /// The request with a fresh signature; unchanged when signing is off or the
+    /// report has no serial number to sign for.
+    static func signed(_ request: URLRequest, by signer: DeviceSigner?) -> URLRequest {
+        guard let signer, let body = request.httpBody,
+              let serial = request.value(forHTTPHeaderField: "X-Device-Serial"),
+              let server = request.url?.host else { return request }
+        var signed = request
+        for (header, value) in signer.headers(body: body, serial: serial, server: server) {
+            signed.setValue(value, forHTTPHeaderField: header)
+        }
+        return signed
     }
 
     /// Backoff before the next attempt: 1s, then 2s, doubling -- the same

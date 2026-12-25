@@ -70,7 +70,7 @@ window shows a profile-set value as read-only:
 
 `ApiUrl`, `DeviceId`, `Passphrase`, `ApiKey`, `CollectionInterval`, `LogLevel`,
 `EnabledModules`, `OsqueryPath`, `OsqueryExtensionPath`, `ExtensionEnabled`,
-`NetworkQualityEnabled`, `Timeout`, `CompressPayload`,
+`NetworkQualityEnabled`, `Timeout`, `CompressPayload`, `DeviceIdentity`,
 `MaxRetryAttempts`, `QueryTimeoutSeconds`, `ExtensionQueryTimeoutSeconds`,
 `ModuleTimeoutSeconds`, `StorageMode`
 
@@ -84,6 +84,20 @@ all modules.
 
 `NetworkQualityEnabled` (boolean, default `true`) runs the bandwidth test,
 `networkQuality`, with the network module. Set it to `false` to stop that traffic.
+
+`DeviceIdentity` signs each report so the server can tell which device sent it.
+Unset or `off` (the default) adds nothing. `key` uses a key the client makes for
+itself (`/Library/Managed Reports/device-identity.key`, readable by root only).
+Any other value is the common name of a certificate issuer: the client signs with
+the newest valid certificate from that CA in the keychain whose key it may use
+without a prompt, and sends its own key alongside so it can fall back to it if the
+certificate goes away. Only the service (root) can read the key, so a manual run
+as an ordinary user sends unsigned. Which value to use, and the server settings,
+are in the API's `wiki/Device-Credentials.md`.
+
+With the Intune agent's certificate (`Microsoft Intune MDM Agent CA`) note that
+Microsoft does not document or support other software using it. An agent update
+can change or remove it, and any local user of that Mac may be able to use it.
 
 `ModuleTimeoutSeconds` is how long one module may run. A module over its budget
 has the processes it started ended, is left out of the report and is logged; the

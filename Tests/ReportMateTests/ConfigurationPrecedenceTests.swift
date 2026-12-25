@@ -79,7 +79,7 @@ final class ConfigurationPrecedenceTests: XCTestCase {
             "ExtensionEnabled": false, "NetworkQualityEnabled": false,
             "Timeout": 42, "CompressPayload": false, "MaxRetryAttempts": 7,
             "QueryTimeoutSeconds": 11, "ExtensionQueryTimeoutSeconds": 12.5,
-            "ModuleTimeoutSeconds": 13, "StorageMode": "deep",
+            "ModuleTimeoutSeconds": 13, "StorageMode": "deep", "DeviceIdentity": "key",
         ]
         XCTAssertEqual(Set(values.keys), Set(ConfigurationManager.settingKeys))
 
@@ -91,6 +91,7 @@ final class ConfigurationPrecedenceTests: XCTestCase {
         XCTAssertEqual(config.deviceId, "D")
         XCTAssertEqual(config.passphrase, "P")
         XCTAssertEqual(config.apiKey, "K")
+        XCTAssertEqual(config.deviceIdentity, "key")
         XCTAssertEqual(config.collectionInterval, 60)
         XCTAssertEqual(config.logLevel, "debug")
         XCTAssertEqual(config.enabledModules, ["system"])
