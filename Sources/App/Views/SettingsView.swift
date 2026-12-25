@@ -14,28 +14,11 @@
 
 import SwiftUI
 
-struct ScheduleDefinition {
-    let label: String
-    let interval: String
-    let modules: String
-    let plistName: String
-
-    var systemPlistPath: String {
-        "/Library/LaunchDaemons/\(plistName)"
-    }
-
-    static let all: [ScheduleDefinition] = [
-        .init(label: "Hourly", interval: "Every 60 min", modules: "security, network, management", plistName: "com.github.reportmate.hourly.plist"),
-        .init(label: "Fourhourly", interval: "Every 4 hrs", modules: "applications, inventory, system, identity", plistName: "com.github.reportmate.fourhourly.plist"),
-        .init(label: "Daily", interval: "9:00 AM", modules: "hardware, peripherals", plistName: "com.github.reportmate.daily.plist"),
-        .init(label: "Full", interval: "Daily, 4:00-6:00 AM", modules: "All modules", plistName: "com.github.reportmate.allmodules.plist"),
-    ]
-}
-
 struct SettingsView: View {
     @Bindable var viewModel: SettingsViewModel
     @Environment(XPCClient.self) private var xpcClient
 
+    @State private var schedules: [CollectionSchedule] = []
     @State private var plistPopoverSchedule: String?
     @State private var plistContent: String = ""
 
@@ -111,6 +94,7 @@ struct SettingsView: View {
         .onAppear {
             viewModel.configure(client: xpcClient)
             viewModel.load()
+            schedules = CollectionSchedule.load()
             Task { @MainActor in apiUrlFocused = false }
         }
     }
@@ -240,7 +224,12 @@ struct SettingsView: View {
             HStack(alignment: .top, spacing: 16) {
                 // Left: Daemon schedules
                 VStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(ScheduleDefinition.all.enumerated()), id: \.element.label) { index, schedule in
+                    if schedules.isEmpty {
+                        Text("This copy of the app carries no schedules.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(schedules.enumerated()), id: \.element.id) { index, schedule in
                         if index > 0 { Divider() }
                         scheduleRow(schedule: schedule)
                     }
@@ -283,14 +272,14 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
-    private func scheduleRow(schedule: ScheduleDefinition) -> some View {
+    private func scheduleRow(schedule: CollectionSchedule) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
-                Text(schedule.label)
+                Text(schedule.title)
                     .font(.callout.bold())
                 Spacer()
 
-                Text(schedule.interval)
+                Text(schedule.timing)
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -303,6 +292,7 @@ struct SettingsView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("View LaunchDaemon plist")
+                .accessibilityLabel("View LaunchDaemon plist for \(schedule.title)")
                 .popover(isPresented: Binding(
                     get: { plistPopoverSchedule == schedule.label },
                     set: { if !$0 { plistPopoverSchedule = nil } }
@@ -310,14 +300,14 @@ struct SettingsView: View {
                     plistPopoverContent(schedule: schedule)
                 }
             }
-            Text(schedule.modules)
+            Text(schedule.moduleSummary(enabled: viewModel.savedEnabledModules))
                 .font(.caption)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
         }
     }
 
     @ViewBuilder
-    private func plistPopoverContent(schedule: ScheduleDefinition) -> some View {
+    private func plistPopoverContent(schedule: CollectionSchedule) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label(schedule.plistName, systemImage: "doc.text")
@@ -346,8 +336,8 @@ struct SettingsView: View {
         .padding()
     }
 
-    private func loadPlist(for schedule: ScheduleDefinition) {
-        let path = schedule.systemPlistPath
+    private func loadPlist(for schedule: CollectionSchedule) {
+        let path = schedule.plistPath
         if let data = FileManager.default.contents(atPath: path),
            let content = String(data: data, encoding: .utf8) {
             plistContent = content
