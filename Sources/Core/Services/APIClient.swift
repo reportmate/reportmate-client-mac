@@ -7,6 +7,8 @@ public class APIClient {
     private let configuration: ReportMateConfiguration
     private let session = URLSession.shared
     private let logger = Logger(label: "reportmate.api")
+    /// Where the client's own signing key is kept; tests point it elsewhere.
+    var deviceKeyPath = DeviceSigner.defaultKeyPath
     
     public init(configuration: ReportMateConfiguration) {
         self.configuration = configuration
@@ -141,10 +143,16 @@ public class APIClient {
         // first attempt landed and only its response was lost. Failures the
         // server would repeat -- a bad passphrase, a body it cannot parse -- are
         // returned at once, since sending them again changes nothing.
+        // Signed afresh on every attempt, over the body exactly as it is sent.
+        let signer = DeviceSigner(setting: configuration.deviceIdentity, keyPath: deviceKeyPath)
+
         let attempts = max(1, configuration.maxRetryAttempts)
         var result: Result<TransmissionResponse, APIError> = .failure(.invalidResponse("No attempt made"))
         for attempt in 1...attempts {
-            result = await send(request)
+            let attempted = Self.signed(
+                request, by: signer, expected: DeviceSigner.isOn(configuration.deviceIdentity))
+            result = await send(attempted)
+            Self.noteReported(attempted, result: result, keyPath: deviceKeyPath)
             guard case .failure(let error) = result, attempt < attempts, Self.isTransient(error) else {
                 return result
             }
@@ -153,6 +161,40 @@ public class APIClient {
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
         }
         return result
+    }
+
+    /// The request with a fresh signature; unchanged when signing is off or the
+    /// report has no serial number to sign for. With signing on and no key to use,
+    /// it is labelled so the server can show it.
+    static func signed(_ request: URLRequest, by signer: DeviceSigner?, expected: Bool = false) -> URLRequest {
+        var signed = request
+        guard let signer else {
+            if expected { signed.setValue(DeviceSigner.noKey, forHTTPHeaderField: DeviceSigner.problemHeader) }
+            return signed
+        }
+        guard let body = request.httpBody,
+              let serial = request.value(forHTTPHeaderField: "X-Device-Serial"),
+              let server = request.url?.host else { return request }
+        let headers = signer.headers(
+            body: body, serial: serial, server: server,
+            contentEncoding: request.value(forHTTPHeaderField: "Content-Encoding") ?? "",
+            idempotencyKey: request.value(forHTTPHeaderField: "Idempotency-Key") ?? "")
+        for (header, value) in headers {
+            signed.setValue(value, forHTTPHeaderField: header)
+        }
+        return signed
+    }
+
+    /// A replaced key is said until the server answers that it kept it. Success
+    /// alone is not that: a proxy or a sign-in page answers 200 too, and so does a
+    /// server with signing switched off.
+    static func noteReported(
+        _ request: URLRequest, result: Result<TransmissionResponse, APIError>, keyPath: String
+    ) {
+        guard case .success(let response) = result, response.success,
+              response.recordedProblem == DeviceSigner.replacedKey,
+              request.value(forHTTPHeaderField: DeviceSigner.problemHeader) == DeviceSigner.replacedKey else { return }
+        DeviceSigner.replacementReported(keyPath: keyPath)
     }
 
     /// Backoff before the next attempt: 1s, then 2s, doubling -- the same
@@ -181,6 +223,62 @@ public class APIClient {
         }
     }
 
+    /// What an HTTP answer means for the report.
+    static func interpret(_ data: Data, _ httpResponse: HTTPURLResponse) -> Result<TransmissionResponse, APIError> {
+        // What the server says it kept counts only on an answer that is
+        // recognisably the API's own.
+        func noting(_ response: TransmissionResponse) -> TransmissionResponse {
+            var response = response
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let fromAPI = json?["success"] as? Bool == true || json?["status"] as? String == "duplicate"
+            response.recordedProblem = fromAPI
+                ? httpResponse.value(forHTTPHeaderField: DeviceSigner.recordedHeader) : nil
+            return response
+        }
+        if httpResponse.statusCode >= 200 && httpResponse.statusCode < 300 {
+            // Try to parse the response, but don't fail if format differs
+            // The API might return different response formats
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            
+            // First try the expected format
+            if let transmissionResponse = try? decoder.decode(TransmissionResponse.self, from: data) {
+                return .success(noting(transmissionResponse))
+            }
+            
+            // If that fails, try to parse as generic success response
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                // Check for various success indicators
+                let isSuccess = (json["success"] as? Bool) ?? 
+                               (json["status"] as? String == "success" ? true : nil) ??
+                               (json["ok"] as? Bool) ?? 
+                               true // Assume success if 2xx status
+                
+                let message = (json["message"] as? String) ?? 
+                             (json["detail"] as? String) ?? 
+                             String(data: data, encoding: .utf8)
+                
+                return .success(noting(TransmissionResponse(
+                    success: isSuccess,
+                    recordsProcessed: (json["recordsProcessed"] as? Int) ?? 1,
+                    message: message,
+                    timestamp: Date()
+                )))
+            }
+            
+            // Fallback: treat any 2xx as success
+            return .success(noting(TransmissionResponse(
+                success: true,
+                recordsProcessed: 1,
+                message: String(data: data, encoding: .utf8),
+                timestamp: Date()
+            )))
+        } else {
+            let errorMessage = String(data: data, encoding: .utf8) ?? "Unknown error"
+            return .failure(.httpError(httpResponse.statusCode, errorMessage))
+        }
+    }
+
     private func send(_ request: URLRequest) async -> Result<TransmissionResponse, APIError> {
         do {
             let (data, response) = try await session.data(for: request)
@@ -189,48 +287,7 @@ public class APIClient {
                 return .failure(.invalidResponse("Invalid response type"))
             }
             
-            if httpResponse.statusCode >= 200 && httpResponse.statusCode < 300 {
-                // Try to parse the response, but don't fail if format differs
-                // The API might return different response formats
-                let decoder = JSONDecoder()
-                decoder.dateDecodingStrategy = .iso8601
-                
-                // First try the expected format
-                if let transmissionResponse = try? decoder.decode(TransmissionResponse.self, from: data) {
-                    return .success(transmissionResponse)
-                }
-                
-                // If that fails, try to parse as generic success response
-                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    // Check for various success indicators
-                    let isSuccess = (json["success"] as? Bool) ?? 
-                                   (json["status"] as? String == "success" ? true : nil) ??
-                                   (json["ok"] as? Bool) ?? 
-                                   true // Assume success if 2xx status
-                    
-                    let message = (json["message"] as? String) ?? 
-                                 (json["detail"] as? String) ?? 
-                                 String(data: data, encoding: .utf8)
-                    
-                    return .success(TransmissionResponse(
-                        success: isSuccess,
-                        recordsProcessed: (json["recordsProcessed"] as? Int) ?? 1,
-                        message: message,
-                        timestamp: Date()
-                    ))
-                }
-                
-                // Fallback: treat any 2xx as success
-                return .success(TransmissionResponse(
-                    success: true,
-                    recordsProcessed: 1,
-                    message: String(data: data, encoding: .utf8),
-                    timestamp: Date()
-                ))
-            } else {
-                let errorMessage = String(data: data, encoding: .utf8) ?? "Unknown error"
-                return .failure(.httpError(httpResponse.statusCode, errorMessage))
-            }
+            return Self.interpret(data, httpResponse)
             
         } catch {
             return .failure(.networkError(error))
@@ -245,6 +302,8 @@ public struct TransmissionResponse: Codable {
     public let recordsProcessed: Int
     public let message: String?
     public let timestamp: Date
+    /// The client's problem label the server says it kept, if it said so.
+    public var recordedProblem: String? = nil
     
     public init(success: Bool, recordsProcessed: Int, message: String?, timestamp: Date) {
         self.success = success
