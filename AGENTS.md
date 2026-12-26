@@ -40,6 +40,11 @@ system_profiler SPPrintersDataType -json 2>/dev/null | jq '[.SPPrintersDataType[
 
 The Swift binary should call bash/jq commands via `BashService.swift`, never Python.
 
+## Documentation
+
+The wiki source is `wiki/`, published to the GitHub wiki by a workflow.
+A change to behaviour, flags, settings or paths updates the matching page in the same pull request.
+
 ## Project Overview
 
 ReportMate macOS Client - A native Swift 6.0 application that collects device telemetry data from macOS endpoints and transmits it to the ReportMate API. Uses osquery as the primary data collection engine with bash fallbacks.

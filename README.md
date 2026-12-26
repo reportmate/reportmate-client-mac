@@ -18,7 +18,9 @@ and `--unregister-daemons` manage the LaunchDaemons, and anything else is the
 collector.
 
 Development guide: [wiki](wiki/README.md). User documentation is in the
-[GitHub wiki](https://github.com/reportmate/reportmate-client-mac/wiki).
+[GitHub wiki](https://github.com/reportmate/reportmate-client-mac/wiki), which is published from the
+[`wiki/`](wiki) folder. Change a page there by pull request; edits made directly
+on the wiki are overwritten.
 
 ## Install
 
